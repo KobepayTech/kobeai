@@ -6,16 +6,27 @@
 <title>K9 Glasses Test</title>
 <style>
 body{margin:0;background:#f4f8f6;color:#143428;font:16px system-ui,sans-serif}
-main{box-sizing:border-box;max-width:610px;margin:44px auto;padding:30px;border-radius:24px;background:#fff;box-shadow:0 12px 40px #102b2415}
+h2{font-size:18px;margin:18px 0 8px} ul{padding-left:22px} li{margin:6px 0} .secondary{background:#eef5f1;color:#164f3d} #back{display:block;margin:0 0 20px} main{box-sizing:border-box;max-width:610px;margin:44px auto;padding:30px;border-radius:24px;background:#fff;box-shadow:0 12px 40px #102b2415}
 img{width:60px;height:60px} h1{margin:12px 0 8px} p{line-height:1.5} button{font:inherit;border:0;border-radius:10px;padding:11px 17px;margin-right:8px;cursor:pointer;background:#006d50;color:white} button:disabled{opacity:.5;cursor:default}
 #disconnect{background:#eef5f1;color:#164f3d} #status{padding:12px 15px;border-radius:10px;background:#edf6f2;min-height:24px}
 </style>
 <main>
+  <button type="button" class="secondary" id="back">Back to K9</button>
   <img src="./assets/icon.png" alt="K9">
-  <h1>Test your glasses</h1>
+  <h1>Connected devices</h1>
   <p>Turn on your V03 Pro and disconnect it from the phone. Choose your pair in the Bluetooth picker.</p>
   <button id="search" type="button">Search for glasses</button><button id="disconnect" type="button" disabled>Disconnect</button>
+  <section id="chooser" hidden aria-label="Available glasses">
+    <h2>Choose your glasses</h2>
+    <ul id="choices"></ul>
+    <button id="cancel" class="secondary" type="button">Cancel search</button>
+  </section>
   <p id="status" role="status" aria-live="polite">Ready to search.</p>
+  <section aria-labelledby="history-title">
+    <h2 id="history-title">Connection history</h2>
+    <p id="history-empty">No successful connections recorded yet.</p>
+    <ul id="history"></ul>
+  </section>
   <p>This local test checks Bluetooth control only. It does not sign you in, access school records, or import photos.</p>
 </main>
 <script src="./glasses-device-test.js" defer></script>
