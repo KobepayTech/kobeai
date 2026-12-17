@@ -7,7 +7,48 @@ let selected = null;
 let generation = 0;
 let retrying = false;
 let activeLoss = null;
+const chooser = document.getElementById('chooser');
+const choices = document.getElementById('choices');
+const history = document.getElementById('history');
+const historyEmpty = document.getElementById('history-empty');
+const bridge = window.k9DevicePanel;
 const setStatus = (text) => { status.textContent = text; };
+function paintHistory(rows) {
+  history.replaceChildren();
+  historyEmpty.hidden = rows.length > 0;
+  for (const row of rows) {
+    const li = document.createElement('li');
+    li.textContent = row.name + ' · ' + row.firmware + ' · last connected ' +
+      new Date(row.lastConnected).toLocaleString();
+    history.append(li);
+  }
+}
+async function record(version) {
+  try { paintHistory(await bridge.record(version)); }
+  catch { setStatus(status.textContent + ' History could not be saved.'); }
+}
+bridge?.onDevices(devices => {
+  choices.replaceChildren();
+  chooser.hidden = devices === null;
+  if (devices === null) return;
+  if (!devices.length) {
+    const li = document.createElement('li');
+    li.textContent = 'Searching for nearby glasses…';
+    choices.append(li);
+  }
+  for (const device of devices) {
+    const li = document.createElement('li');
+    const option = document.createElement('button');
+    option.type = 'button';
+    option.textContent = device.name;
+    option.addEventListener('click', () => bridge.choose(device.key));
+    li.append(option);
+    choices.append(li);
+  }
+});
+document.getElementById('cancel').addEventListener('click', () => bridge?.choose(null));
+document.getElementById('back').addEventListener('click', () => bridge?.close());
+bridge?.history().then(paintHistory).catch(() => { historyEmpty.textContent = 'Connection history is unavailable.'; });
 const uuid = (s) => `0000${s}-0000-1000-8000-00805f9b34fb`;
 const serviceId = uuid('fea8');
 const query = Uint8Array.of(77, 89, 4, 0, 1, 0, 8, 0, 24, 0);
@@ -84,6 +125,7 @@ async function connect() {
     const version = await identify(device.gatt);
     if (epoch !== generation) return;
     setStatus('Connected. Firmware verified: '+version);
+    void record(version);
     disconnect.disabled=false;
     activeLoss = async () => {
       if (retrying || epoch !== generation || selected !== device) return;
@@ -97,6 +139,7 @@ async function connect() {
           if (epoch !== generation) { device.gatt.disconnect(); return; }
           retrying=false;
           setStatus('Reconnected. Firmware verified: '+again);
+          void record(again);
           return;
         } catch { if (epoch !== generation) return; try {device.gatt.disconnect()} catch {} }
       }
@@ -113,4 +156,7 @@ async function connect() {
 
 search.addEventListener('click', () => void connect());
 disconnect.addEventListener('click', () => reset('Disconnected.'));
-if (!navigator.bluetooth) reset('Bluetooth is unavailable in this Windows session.');
+if (!bridge || !navigator.bluetooth) {
+  reset('The local glasses connection is unavailable.');
+  search.disabled = true;
+}
