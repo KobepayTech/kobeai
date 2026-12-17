@@ -445,9 +445,27 @@ async function handle(request) {
 }
 
 async function drain() {
-  const claimed = await api(`/v1/vision/analyze/pending?worker=${encodeURIComponent(WORKER_ID)}&limit=${BATCH}`);
-  const requests = claimed?.requests ?? [];
-  for (const r of requests) {
+  let count = 0;
+  for (; count < BATCH; count++) {
+    // Don't claim queued work until we're ready to renew and execute it.
+    const claimed = await api(`/v1/vision/analyze/pending?worker=${encodeURIComponent(WORKER_ID)}&limit=1&lease=1`);
+    const r = claimed?.requests?.[0];
+    if (!r) break;
+    let renewing = false;
+    const heartbeat = setInterval(async () => {
+      if (renewing) return;
+      renewing = true;
+      try {
+        await api(`/v1/vision/analyze/${r.id}/renew`, {
+          method: "POST",
+          body: JSON.stringify({ claim_token: r.claim_token }),
+        });
+      } catch (err) {
+        console.warn(`[k9-worker] couldn't renew ${r.id}:`, err instanceof Error ? err.message : err);
+      } finally {
+        renewing = false;
+      }
+    }, 60_000);
     let response;
     let ok = true;
     try {
@@ -457,17 +475,18 @@ async function drain() {
       ok = false;
       response = { generator: GENERATOR, error: err instanceof Error ? err.message : String(err) };
     }
+    clearInterval(heartbeat);
     try {
       await api(`/v1/vision/analyze/${r.id}/complete`, {
         method: "POST",
-        body: JSON.stringify({ ok, response, worker: WORKER_ID }),
+        body: JSON.stringify({ ok, response, claim_token: r.claim_token }),
       });
       console.log(`[k9-worker] ${ok ? "completed" : "failed"} request ${r.id} (${r.reason ?? "manual"}): ${String(r.question).slice(0, 60)}…`);
     } catch (err) {
       console.warn(`[k9-worker] couldn't complete ${r.id}:`, err instanceof Error ? err.message : err);
     }
   }
-  return requests.length;
+  return count;
 }
 
 async function main() {

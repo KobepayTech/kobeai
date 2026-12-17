@@ -10,6 +10,7 @@ import {
   enqueueVisionAnalysis,
   ensureVisionQueueTables,
   listVisionRequests,
+  renewVisionClaim,
 } from "../lib/vision-queue";
 import { onLensRequestCompleted } from "./teacher-lens";
 
@@ -87,15 +88,38 @@ router.post("/v1/vision/analyze", requireStaff, async (req, res) => {
  * Query: worker=<id> limit=<n>
  */
 router.get("/v1/vision/analyze/pending", requireWorkerOrStaff, async (req, res) => {
+  // Legacy workers cannot safely finish fenced claims. Reject before claiming.
+  if (req.query["lease"] !== "1") {
+    res.status(426).json({ error: "vision_worker_upgrade_required" });
+    return;
+  }
   const worker = cleanText(req.query["worker"], 100) ?? "anonymous-worker";
   const limit = Math.max(1, Math.min(50, Number(req.query["limit"] ?? 5)));
   const claimed = await claimVisionRequests(worker, limit);
   res.json({ requests: claimed });
 });
 
+function claimToken(value: unknown): string | null {
+  return typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) ? value : null;
+}
+
+router.post("/v1/vision/analyze/:id/renew", requireWorkerOrStaff, async (req, res) => {
+  const id = Number(req.params.id);
+  const token = claimToken(req.body?.claim_token);
+  if (!Number.isSafeInteger(id) || id <= 0 || !token) {
+    res.status(400).json({ error: "invalid_claim" });
+    return;
+  }
+  if (!(await renewVisionClaim(id, token))) {
+    res.status(409).json({ error: "vision_claim_lost" });
+    return;
+  }
+  res.json({ ok: true });
+});
+
 /**
  * POST /v1/vision/analyze/:id/complete
- * Worker posts its answer back. Body: { ok: bool, response: {...} }
+ * Worker posts its answer back. Body: { ok: bool, response: {...}, claim_token: UUID }
  */
 router.post("/v1/vision/analyze/:id/complete", requireWorkerOrStaff, async (req, res) => {
   const id = Number(req.params.id);
@@ -108,10 +132,14 @@ router.post("/v1/vision/analyze/:id/complete", requireWorkerOrStaff, async (req,
     req.body?.response && typeof req.body.response === "object"
       ? (req.body.response as Record<string, unknown>)
       : {};
-  const worker = cleanText(req.body?.worker, 100);
-  const updated = await completeVisionRequest(id, { ok, response, worker });
+  const token = claimToken(req.body?.claim_token);
+  if (!token) {
+    res.status(400).json({ error: "invalid_claim" });
+    return;
+  }
+  const updated = await completeVisionRequest(id, { ok, response, token });
   if (!updated) {
-    res.status(404).json({ error: "vision_request_not_found" });
+    res.status(409).json({ error: "vision_claim_lost" });
     return;
   }
   res.json({ request: updated });

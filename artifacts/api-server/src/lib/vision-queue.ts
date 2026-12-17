@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { pool } from "@workspace/db";
 import { logger } from "./logger";
 
@@ -45,6 +46,17 @@ export function ensureVisionQueueTables(): Promise<void> {
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           completed_at TIMESTAMPTZ
         )
+      `);
+      await pool.query(`
+        ALTER TABLE vision_analysis_requests
+          ADD COLUMN IF NOT EXISTS claim_token UUID,
+          ADD COLUMN IF NOT EXISTS lease_until TIMESTAMPTZ,
+          ADD COLUMN IF NOT EXISTS claim_attempts INTEGER NOT NULL DEFAULT 0
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS vision_queue_lease_idx
+          ON vision_analysis_requests (lease_until, id)
+          WHERE status = 'in_progress'
       `);
       await pool.query(`
         CREATE INDEX IF NOT EXISTS vision_queue_status_priority_idx
@@ -99,12 +111,29 @@ export async function enqueueVisionAnalysis(opts: EnqueueOptions): Promise<Visio
  * UPDATE SKIP LOCKED so multiple workers can drain the queue in parallel.
  * Flips status to 'in_progress' and stamps claimed_by_worker + claimed_at.
  */
-export async function claimVisionRequests(worker: string, limit: number): Promise<VisionAnalysisRequest[]> {
+export async function claimVisionRequests(worker: string, limit: number): Promise<Array<VisionAnalysisRequest & { claim_token: string }>> {
   await ensureVisionQueueTables();
-  const cappedLimit = Math.max(1, Math.min(50, limit));
+  const cappedLimit = Number.isFinite(limit) ? Math.max(1, Math.min(50, Math.floor(limit))) : 1;
+  const token = randomUUID();
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    // Requeue an expired claim, but stop after three deliveries. Limit sweep
+    // work per poll and never wait on a row another worker is operating on.
+    await client.query(`
+      WITH expired AS (
+        SELECT id FROM vision_analysis_requests
+        WHERE status = 'in_progress' AND (lease_until IS NULL OR lease_until <= NOW())
+        ORDER BY lease_until ASC NULLS FIRST, id
+        FOR UPDATE SKIP LOCKED LIMIT 50
+      )
+      UPDATE vision_analysis_requests AS req SET
+        status = CASE WHEN claim_attempts >= 3 THEN 'failed' ELSE 'pending' END,
+        response = CASE WHEN claim_attempts >= 3 THEN '{"error":"vision_worker_retry_limit"}'::jsonb ELSE NULL END,
+        completed_at = CASE WHEN claim_attempts >= 3 THEN NOW() ELSE NULL END,
+        claim_token = NULL, claimed_by_worker = NULL, claimed_at = NULL, lease_until = NULL
+      FROM expired WHERE req.id = expired.id
+    `);
     const picked = await client.query(
       `SELECT id FROM vision_analysis_requests
        WHERE status = 'pending'
@@ -120,13 +149,14 @@ export async function claimVisionRequests(worker: string, limit: number): Promis
     const ids = picked.rows.map((r) => Number(r.id));
     const updated = await client.query(
       `UPDATE vision_analysis_requests
-       SET status = 'in_progress', claimed_by_worker = $1, claimed_at = NOW()
+       SET status = 'in_progress', claimed_by_worker = $1, claimed_at = NOW(),
+           claim_token = $3, lease_until = NOW() + INTERVAL '5 minutes', claim_attempts = claim_attempts + 1
        WHERE id = ANY($2::bigint[])
        RETURNING *`,
-      [worker, ids],
+      [worker, ids, token],
     );
     await client.query("COMMIT");
-    return updated.rows.map(rowToRequest);
+    return updated.rows.map((row) => ({ ...rowToRequest(row), claim_token: token }));
   } catch (err) {
     await client.query("ROLLBACK").catch(() => undefined);
     throw err;
@@ -135,9 +165,18 @@ export async function claimVisionRequests(worker: string, limit: number): Promis
   }
 }
 
+export async function renewVisionClaim(id: number, token: string): Promise<boolean> {
+  await ensureVisionQueueTables();
+  const result = await pool.query(`
+    UPDATE vision_analysis_requests SET lease_until = NOW() + INTERVAL '5 minutes'
+    WHERE id = $1 AND status = 'in_progress' AND claim_token = $2 AND lease_until > NOW()
+  `, [id, token]);
+  return result.rowCount === 1;
+}
+
 export async function completeVisionRequest(
   id: number,
-  outcome: { ok: boolean; response?: Record<string, unknown> | null; worker?: string | null },
+  outcome: { ok: boolean; response?: Record<string, unknown> | null; token: string },
 ): Promise<VisionAnalysisRequest | null> {
   await ensureVisionQueueTables();
   const rows = await pool.query(
@@ -145,10 +184,10 @@ export async function completeVisionRequest(
      SET status = $2,
          response = $3::jsonb,
          completed_at = NOW(),
-         claimed_by_worker = COALESCE($4, claimed_by_worker)
-     WHERE id = $1
+         claim_token = NULL, lease_until = NULL
+     WHERE id = $1 AND status = 'in_progress' AND claim_token = $4 AND lease_until > NOW()
      RETURNING *`,
-    [id, outcome.ok ? "completed" : "failed", JSON.stringify(outcome.response ?? {}), outcome.worker ?? null],
+    [id, outcome.ok ? "completed" : "failed", JSON.stringify(outcome.response ?? {}), outcome.token],
   );
   if (!rows.rows[0]) return null;
   return rowToRequest(rows.rows[0]);
