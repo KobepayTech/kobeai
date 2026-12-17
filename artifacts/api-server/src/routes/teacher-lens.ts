@@ -341,7 +341,7 @@ router.post("/v1/teacher-lens/paper-graded", requireTeacher, async (req, res) =>
     }
   }
 
-  const sessionId = Number.isFinite(Number(body.session_id)) ? Number(body.session_id) : null;
+  const sessionId = positiveInt(body.session_id);
   const subject = text(body.subject, 200) ?? exam?.subject ?? null;
   const assessment = text(body.assessment_title, 300) ?? exam?.title ?? null;
   const paperImage = text(body.paper_image_key, 300);
