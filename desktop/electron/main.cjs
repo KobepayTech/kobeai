@@ -13,6 +13,7 @@ const http = require('http');
 const net = require('net');
 const os = require('os');
 const path = require('path');
+const { pathToFileURL } = require('url');
 const PostgresManager = require('./pg-bootstrap.cjs');
 
 const APP_NAME = 'K9 School Server';
@@ -437,11 +438,12 @@ function progress(pct, msg) {
 
 // Electron does not display Chromium's Bluetooth picker automatically. Keep the
 // choice explicit and scoped to the local Teacher Lens page.
-function registerTeacherBluetoothPicker(win) {
+function registerTeacherBluetoothPicker(win, exactFileUrl) {
   const wc = win.webContents;
   let pending = null;
   function isTeacherPage() {
     try {
+      if (exactFileUrl) return wc.getURL() === exactFileUrl;
       const actual = new URL(wc.getURL());
       const teacher = new URL(localUrl('/teacher/'));
       return actual.origin === teacher.origin &&
@@ -569,6 +571,30 @@ function createMainWindow() {
   });
 }
 
+let localDeviceWindow = null;
+function openLocalGlassesTest() {
+  if (process.platform !== 'win32' || !mainWindow || mainWindow.isDestroyed()) return;
+  if (localDeviceWindow && !localDeviceWindow.isDestroyed()) {
+    localDeviceWindow.show();
+    localDeviceWindow.focus();
+    return;
+  }
+  const file = path.join(__dirname, 'glasses-device-test.html');
+  localDeviceWindow = new BrowserWindow({
+    parent: mainWindow,
+    width: 720,
+    height: 580,
+    title: 'K9 Glasses Test',
+    icon: iconPath(),
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, partition: 'k9-local-device-test' },
+  });
+  localDeviceWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  localDeviceWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+  registerTeacherBluetoothPicker(localDeviceWindow, pathToFileURL(file).href);
+  localDeviceWindow.once('closed', () => { localDeviceWindow = null; });
+  void localDeviceWindow.loadFile(file);
+}
+
 function showMainWindow() {
   if (!mainWindow) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
@@ -599,6 +625,7 @@ async function showAdminLogin() {
 function k9MenuItems() {
   return [
     { label: 'Open Teacher Dashboard', click: showMainWindow },
+    ...(process.platform === 'win32' ? [{ label: 'Test glasses (no sign-in)', click: openLocalGlassesTest }] : []),
     { label: 'Open Parent Portal in Browser', click: () => shell.openExternal(lanUrl('/parent/')) },
     { type: 'separator' },
     { label: 'Copy Classroom TV Link', click: () => copyLink(lanUrl(`/tv/?key=${secrets.kioskSecret}`), 'Classroom TV link') },
