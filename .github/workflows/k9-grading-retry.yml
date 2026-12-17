@@ -1,0 +1,41 @@
+name: K9 grading retry
+on:
+  push:
+    branches: [codex/k9-graded-paper-retry]
+  pull_request:
+    paths:
+      - artifacts/api-server/src/routes/teacher-lens.ts
+      - scripts/k9-grading-retry.integration.cjs
+      - .github/workflows/k9-grading-retry.yml
+permissions:
+  contents: read
+jobs:
+  grading-retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: synthetic-ci-password
+          POSTGRES_DB: k9_retry_test
+        ports:
+          - 39417:5432
+        options: >-
+          --health-cmd "pg_isready -U fixture -d k9_retry_test"
+          --health-interval 4s
+          --health-timeout 4s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install isolated fixture dependencies
+        run: npm install --prefix "$RUNNER_TEMP/k9-retry-deps" --ignore-scripts --no-audit --no-fund express@5.2.1 multer@2.1.1 pg@8.16.3 typescript@5.9.3
+      - name: Test grading retry over HTTP
+        env:
+          K9_TEST_NODE_DEPS: ${{ runner.temp }}/k9-retry-deps
+          K9_RETRY_TEST_DATABASE_URL: postgres://fixture:synthetic-ci-password@127.0.0.1:39417/k9_retry_test
+        run: node scripts/k9-grading-retry.integration.cjs
