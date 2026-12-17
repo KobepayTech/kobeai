@@ -503,6 +503,7 @@ function k9MenuItems() {
     { label: 'Open Parent Portal in Browser', click: () => shell.openExternal(lanUrl('/parent/')) },
     { type: 'separator' },
     { label: 'Copy Classroom TV Link', click: () => copyLink(lanUrl(`/tv/?key=${secrets.kioskSecret}`), 'Classroom TV link') },
+    { label: 'Open Teacher Lens on this PC', click: () => shell.openExternal(localUrl('/lens/')) },
     { label: 'Copy Teacher Lens Link', click: () => copyLink(lanUrl('/lens/'), 'Teacher Lens link') },
     { label: 'Copy Parent Portal Link', click: () => copyLink(lanUrl('/parent/'), 'Parent portal link') },
     { type: 'separator' },
