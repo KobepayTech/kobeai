@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - "codex/k9-windows-heycyan-connection"
+      - "codex/k9-glasses-workspace"
     tags:
       - "k9-v*"
 
