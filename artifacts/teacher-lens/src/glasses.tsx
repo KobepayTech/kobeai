@@ -112,6 +112,8 @@ const HEYCYAN_SERVICES = [
   "de5bf728-d711-4e47-af26-65e3012a5dc7",
   "7905fff0-b5ce-4e99-a40f-4b1e122d00d0",
 ];
+// Observed on the physical V03 Pro. Only verify it on named V03/AG08 devices.
+const V03_DATA_SERVICE = "0000ae00-0000-1000-8000-00805f9b34fb";
 const HEYCYAN_NAMES = ["HeyCyan", "Hey Cyan", "W610", "W630", "W640", "W660", "M02S", "A02S", "AG08", "V03"];
 
 function WindowsGlassesControl() {
@@ -142,7 +144,7 @@ function WindowsGlassesControl() {
           ...HEYCYAN_NAMES.map((namePrefix) => ({ namePrefix })),
           ...HEYCYAN_SERVICES.map((uuid) => ({ services: [uuid] })),
         ],
-        optionalServices: HEYCYAN_SERVICES,
+        optionalServices: [...HEYCYAN_SERVICES, V03_DATA_SERVICE],
       });
       if (!stillCurrent()) return;
       const gatt = chosen.gatt;
@@ -169,7 +171,10 @@ function WindowsGlassesControl() {
         return;
       }
       let supported = false;
-      for (const uuid of HEYCYAN_SERVICES) {
+      const services = /^(V03|AG08)/i.test(chosen.name ?? "")
+        ? [V03_DATA_SERVICE, ...HEYCYAN_SERVICES]
+        : HEYCYAN_SERVICES;
+      for (const uuid of services) {
         if (!stillCurrent()) return;
         try {
           await server.getPrimaryService(uuid);
