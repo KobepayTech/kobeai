@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import express, { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -79,6 +80,16 @@ function ensureTables(): Promise<void> {
           graded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           paper_image_key TEXT,
           metadata JSONB NOT NULL DEFAULT '{}'::jsonb
+        )
+      `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS teacher_lens_paper_receipts (
+          teacher_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          request_key TEXT NOT NULL,
+          payload_hash TEXT NOT NULL,
+          paper_id INTEGER REFERENCES graded_papers(id) ON DELETE CASCADE,
+          receipt JSONB,
+          PRIMARY KEY (teacher_user_id, request_key)
         )
       `);
       await pool.query(`
@@ -253,6 +264,33 @@ router.post("/v1/teacher-lens/session/:id/end", requireTeacher, async (req, res)
 router.post("/v1/teacher-lens/paper-graded", requireTeacher, async (req, res) => {
   await ensureTables();
   const body = req.body ?? {};
+  const { request_key: requestKey, ...receiptPayload } = body;
+  if (requestKey !== undefined && (typeof requestKey !== "string" || !/^[a-f0-9]{32}$/.test(requestKey))) {
+    res.status(400).json({ error: "invalid_request_key" });
+    return;
+  }
+  const teacherId = req.auth!.user_id;
+  const payloadHash = requestKey === undefined ? "" :
+    createHash("sha256").update(JSON.stringify(receiptPayload, (_key, value: unknown) =>
+      value && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+        : value
+    )).digest("hex");
+  const replay = (row: { payload_hash: string; receipt: unknown }) => {
+    if (row.payload_hash !== payloadHash) res.status(409).json({ error: "request_key_conflict" });
+    else if (!row.receipt) res.status(503).json({ error: "receipt_unavailable" });
+    else res.status(200).json(row.receipt);
+  };
+  if (requestKey !== undefined) {
+    const previous = await pool.query(
+      "SELECT payload_hash, receipt FROM teacher_lens_paper_receipts WHERE teacher_user_id = $1 AND request_key = $2",
+      [teacherId, requestKey],
+    );
+    if (previous.rows[0]) {
+      replay(previous.rows[0]);
+      return;
+    }
+  }
   const studentCode = text(body.student_code, 100);
   if (!studentCode) {
     res.status(400).json({ error: "student_code required" });
@@ -334,6 +372,23 @@ router.post("/v1/teacher-lens/paper-graded", requireTeacher, async (req, res) =>
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    if (requestKey !== undefined) {
+      const claimed = await client.query(
+        `INSERT INTO teacher_lens_paper_receipts (teacher_user_id, request_key, payload_hash)
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING request_key`,
+        [teacherId, requestKey, payloadHash],
+      );
+      if (!claimed.rows.length) {
+        const previous = await client.query(
+          "SELECT payload_hash, receipt FROM teacher_lens_paper_receipts WHERE teacher_user_id = $1 AND request_key = $2",
+          [teacherId, requestKey],
+        );
+        await client.query("ROLLBACK");
+        if (previous.rows[0]) replay(previous.rows[0]);
+        else res.status(503).json({ error: "receipt_unavailable" });
+        return;
+      }
+    }
     const paper = await client.query(
       `INSERT INTO graded_papers (
          session_id, teacher_user_id, student_code, class_id, subject,
@@ -391,6 +446,21 @@ router.post("/v1/teacher-lens/paper-graded", requireTeacher, async (req, res) =>
         gradedPaperId: paperId,
         recordedBy: req.auth?.user_id ?? null,
       });
+    }
+    if (requestKey !== undefined) {
+      const receipt = {
+        paper: paper.rows[0],
+        summary: { total, correct, incorrect, score_percent: score },
+        result: recorded ? { ...recorded.result, exam: recorded.exam, standing: null } : null,
+        curated_notes_generated: 0,
+        retest: null,
+        skills: null,
+      };
+      await client.query(
+        `UPDATE teacher_lens_paper_receipts SET paper_id = $3, receipt = $4::jsonb
+         WHERE teacher_user_id = $1 AND request_key = $2`,
+        [teacherId, requestKey, paperId, JSON.stringify(receipt)],
+      );
     }
     await client.query("COMMIT");
 
