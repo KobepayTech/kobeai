@@ -139,7 +139,7 @@ function Setup({ onReady, initialServer }: { onReady: (a: StoredAuth) => void; i
         <span style={{ color: "var(--brand-green)" }}>KobeAI</span> Lens
       </h1>
       <p style={{ color: "var(--brand-muted)", marginTop: -6, marginBottom: 20 }}>
-        Step 1: connect to your school server. Join the school Wi-Fi and enter the HTTPS address supplied by your administrator. Sign in with your school teacher account, then connect Rokid from Connections.
+        Sign in with your teacher account to connect your glasses. On this PC, use the local K9 server address. On a phone, use the school’s HTTPS address.
       </p>
       <label htmlFor="school-server">School server URL</label>
       <input id="school-server" value={apiBase} onChange={(e) => setApiBase(e.target.value)} placeholder="https://school.local" />
@@ -830,7 +830,9 @@ export function App() {
   const serverStatus = useServerConnection(auth);
   const authRef = useRef(auth);
   authRef.current = auth;
-  const [connectionsOpen, setConnectionsOpen] = useState(false);
+  const [connectionsOpen, setConnectionsOpen] = useState(() =>
+    new URLSearchParams(window.location.search).get("view") === "glasses",
+  );
   const [initialServer, setInitialServer] = useState("");
   const [workspaceOpen, setWorkspaceOpen] = useState(true);
   const [captures, setCaptures] = useState<CaptureActivity[]>([]);
