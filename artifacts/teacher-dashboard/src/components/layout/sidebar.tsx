@@ -32,6 +32,7 @@ import {
   Bot,
   Banknote,
   Brain,
+  Glasses,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -122,6 +123,13 @@ export function Sidebar() {
       </div>
 
       <nav className="flex-1 overflow-y-auto py-6 px-4 space-y-1">
+        {can.teaching && (
+          <a href="/lens/?view=glasses" target="_blank" rel="noopener noreferrer"
+            className="flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground">
+            <Glasses className="h-5 w-5" aria-hidden="true" />
+            Glasses
+          </a>
+        )}
         {school.map((item) => (
           <NavLink key={item.href} item={item} active={isActive(item.href)} />
         ))}
