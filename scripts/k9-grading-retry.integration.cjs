@@ -50,9 +50,9 @@ async function main() {
       method:"POST",headers:{"content-type":"application/json","x-fixture-teacher":String(owner),"x-drop":drop},
       body:JSON.stringify(body)
     });
-    const body = { student_code:"FIXTURE-01", items:[{ question_number:1,is_correct:true }], request_key:"a".repeat(32) };
+    const body = { session_id:null, student_code:"FIXTURE-01", items:[{ question_number:1,is_correct:true }], request_key:"a".repeat(32) };
     await assert.rejects(post(body, 1, "yes"));
-    const replay = await post({items:body.items,request_key:body.request_key,student_code:body.student_code});
+    const replay = await post({items:body.items,request_key:body.request_key,student_code:body.student_code,session_id:null});
     assert.equal(replay.status,200);
     const original = await replay.json();
     assert.equal(original.summary.correct,1);
