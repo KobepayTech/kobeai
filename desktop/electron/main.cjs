@@ -588,6 +588,7 @@ function noteDeviceConnection(choice, firmware) {
 function openLocalGlassesTest() {
   if (process.platform !== 'win32' || !mainWindow || mainWindow.isDestroyed()) return;
   if (devicePanel && !devicePanel.webContents.isDestroyed()) {
+    devicePanel.setVisible(true);
     devicePanel.webContents.focus();
     return;
   }
@@ -658,7 +659,12 @@ function openLocalGlassesTest() {
     if (!wc.isDestroyed()) wc.close({ waitForBeforeUnload: false });
     if (!host.isDestroyed()) host.webContents.focus();
   };
-  const onBack = event => { if (valid(event)) clean(); };
+  const onBack = event => {
+    if (!valid(event)) return;
+    finish(null);
+    panel.setVisible(false);
+    if (!host.isDestroyed()) host.webContents.focus();
+  };
   ipcMain.on('k9-devices-choose', onChoose);
   ipcMain.on('k9-devices-back', onBack);
   ipcMain.handle('k9-devices-history', event => {
