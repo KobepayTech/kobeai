@@ -139,7 +139,7 @@ function Setup({ onReady, initialServer }: { onReady: (a: StoredAuth) => void; i
         <span style={{ color: "var(--brand-green)" }}>KobeAI</span> Lens
       </h1>
       <p style={{ color: "var(--brand-muted)", marginTop: -6, marginBottom: 20 }}>
-        Step 1: connect to your school server. Join the school Wi-Fi and enter the HTTPS address supplied by your administrator. Sign in with your school teacher account, then connect Rokid from Connections.
+        Sign in with your teacher account to connect your glasses. On this PC, use the local K9 server address. On a phone, use the school’s HTTPS address.
       </p>
       <label htmlFor="school-server">School server URL</label>
       <input id="school-server" value={apiBase} onChange={(e) => setApiBase(e.target.value)} placeholder="https://school.local" />
@@ -593,7 +593,10 @@ function MarkPanel({
     });
   };
 
+  const pendingSave = useRef<{ signature: string; key: string } | null>(null);
+  const saving = useRef(false);
   const submit = async () => {
+    if (saving.current) return;
     const code = studentCode.trim();
     if (!code) return;
     const filled = items.filter(
@@ -604,6 +607,7 @@ function MarkPanel({
       speak(exam ? "Enter the marks or add a question first." : "Add at least one question first.");
       return;
     }
+    saving.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -622,7 +626,17 @@ function MarkPanel({
           marks_possible: num(marks_possible),
         })),
       };
-      const r = await apiPost<PaperGraded>(auth, "/v1/teacher-lens/paper-graded", payload);
+      const signature = JSON.stringify(payload);
+      if (!pendingSave.current || pendingSave.current.signature !== signature) {
+        const key = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+          (byte) => byte.toString(16).padStart(2, "0")).join("");
+        pendingSave.current = { signature, key };
+      }
+      const r = await apiPost<PaperGraded>(auth, "/v1/teacher-lens/paper-graded", {
+        ...payload,
+        request_key: pendingSave.current.key,
+      });
+      pendingSave.current = null;
       if (r.result) {
         // The server whispers the result through the earbud. Keep the sheet
         // open on the same exam so the next paper is one tap away.
@@ -664,6 +678,7 @@ function MarkPanel({
       setError(errorDetail(err));
       speak("Couldn't save. Try again.");
     } finally {
+      saving.current = false;
       setBusy(false);
     }
   };
@@ -830,7 +845,9 @@ export function App() {
   const serverStatus = useServerConnection(auth);
   const authRef = useRef(auth);
   authRef.current = auth;
-  const [connectionsOpen, setConnectionsOpen] = useState(false);
+  const [connectionsOpen, setConnectionsOpen] = useState(() =>
+    new URLSearchParams(window.location.search).get("view") === "glasses",
+  );
   const [initialServer, setInitialServer] = useState("");
   const [workspaceOpen, setWorkspaceOpen] = useState(true);
   const [captures, setCaptures] = useState<CaptureActivity[]>([]);

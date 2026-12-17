@@ -3,6 +3,10 @@ name: K9 Desktop (Windows)
 on:
   workflow_dispatch:
   push:
+    branches:
+      - "codex/k9-windows-heycyan-connection"
+      - "codex/k9-glasses-workspace"
+      - "codex/k9-teacher-pilot-preview"
     tags:
       - "k9-v*"
 
