@@ -112,7 +112,7 @@ const HEYCYAN_SERVICES = [
   "de5bf728-d711-4e47-af26-65e3012a5dc7",
   "7905fff0-b5ce-4e99-a40f-4b1e122d00d0",
 ];
-const HEYCYAN_NAMES = ["HeyCyan", "Hey Cyan", "W610", "W630", "W640", "W660", "M02S", "A02S"];
+const HEYCYAN_NAMES = ["HeyCyan", "Hey Cyan", "W610", "W630", "W640", "W660", "M02S", "A02S", "AG08"];
 
 function WindowsGlassesControl() {
   const bt = (navigator as Navigator & { bluetooth?: WindowsBluetooth }).bluetooth;
