@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { benchmarkGlasses } from "./glasses";
+import { benchmarkGlasses, isWindowsGlassesClient } from "./glasses";
 import type { TeacherAuth } from "./TeacherWorkspace";
 
 /** Keep the one glasses control mounted when opening/closing settings. */
@@ -17,6 +17,7 @@ export function Connections({
   children: ReactNode;
 }) {
   const [status, setStatus] = useState("");
+  const windowsGlasses = isWindowsGlassesClient();
   const [busy, setBusy] = useState(false);
   const [bench, setBench] = useState("");
   const request = useRef<AbortController | null>(null);
@@ -70,16 +71,15 @@ export function Connections({
           <header className="teacher-heading">
             <div>
               <span className="teacher-eyebrow">KobeAI · CONNECTIONS</span>
-              <h1>Ready to connect</h1>
-              <p>One-time setup. Automatic reconnection.</p>
+              <h1>{windowsGlasses ? "Glasses" : "Ready to connect"}</h1>
+              <p>{windowsGlasses ? "Connect glasses directly to this Windows PC." : "Connect your glasses and school server."}</p>
             </div>
             <button onClick={onClose}>Done</button>
           </header>
           <article className="teacher-card">
             <h2>1 · School server</h2>
             <p>
-              The Android app sends your questions and captured photos to this
-              server using your teacher account.
+              Teacher Lens uses this server and your teacher account.
             </p>
             <label>
               Current server address
@@ -113,8 +113,8 @@ export function Connections({
               </p>
             </details>
           </article>
-          <article className="teacher-card">
-            <h2>2 · Rokid glasses</h2>
+          {window.KobeNative && <article className="teacher-card">
+            <h2>2 · Android glasses</h2>
             <p>Glasses → Bluetooth → this Android phone → school server.</p>
             <details>
               <summary>Pairing steps and Rokid licence</summary>
@@ -171,18 +171,14 @@ export function Connections({
                 {bench}
               </p>
             )}
-          </article>
+          </article>}
         </>
       )}
-      <div className={open ? "teacher-card connection-controls" : undefined}>
+      <div hidden={windowsGlasses && !open} className={open ? "teacher-card connection-controls" : undefined}>
         {children}
       </div>
-      {open && (
-        <p className="teacher-muted">
-          The web preview cannot pair Bluetooth glasses. Use the installed
-          Android app for the native Rokid dialogs. Physical pairing has not yet
-          been verified on our hardware.
-        </p>
+      {open && !windowsGlasses && !window.KobeNative && (
+        <p className="teacher-muted">For built-in Android glasses support, open the installed Teacher Lens app.</p>
       )}
     </section>
   );
