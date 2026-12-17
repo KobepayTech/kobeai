@@ -435,6 +435,76 @@ function progress(pct, msg) {
   if (splashWindow && !splashWindow.isDestroyed()) splashWindow.webContents.send('boot-progress', { pct, msg });
 }
 
+// Electron does not display Chromium's Bluetooth picker automatically. Keep the
+// choice explicit and scoped to the local Teacher Lens page.
+function registerTeacherBluetoothPicker(win) {
+  const wc = win.webContents;
+  let pending = null;
+  function isTeacherPage() {
+    try {
+      const actual = new URL(wc.getURL());
+      const teacher = new URL(localUrl('/teacher/'));
+      return actual.origin === teacher.origin &&
+        (actual.pathname === '/teacher/' || actual.pathname === '/teacher');
+    } catch { return false; }
+  }
+  function finish(state, deviceId = '') {
+    if (pending !== state) return;
+    pending = null;
+    clearTimeout(state.chooseTimer);
+    clearTimeout(state.deadline);
+    if (!wc.isDestroyed()) state.callback(deviceId);
+  }
+  async function choose(state) {
+    if (pending !== state || wc.isDestroyed() || !isTeacherPage()) {
+      finish(state);
+      return;
+    }
+    state.choosing = true;
+    const choices = Array.from(state.devices.values()).slice(0, 8);
+    const names = choices.map(({ deviceName }) =>
+      String(deviceName || 'Unnamed glasses').replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ').slice(0, 60));
+    try {
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'question',
+        title: 'Connect glasses',
+        message: 'Choose your glasses',
+        detail: 'Only the pair you select will be connected.',
+        buttons: [...names, 'Cancel'],
+        cancelId: choices.length,
+        defaultId: choices.length,
+        noLink: true,
+      });
+      const deviceId = isTeacherPage() && state.devices.has(choices[response]?.deviceId)
+        ? choices[response].deviceId : '';
+      finish(state, deviceId);
+    } catch { finish(state); }
+  }
+  wc.on('select-bluetooth-device', (event, devices, callback) => {
+    event.preventDefault();
+    if (process.platform !== 'win32' || !isTeacherPage()) { callback(''); return; }
+    if (!pending) {
+      const state = { callback, devices: new Map(), choosing: false, chooseTimer: null, deadline: null };
+      pending = state;
+      state.deadline = setTimeout(() => finish(state), 15000);
+    }
+    const state = pending;
+    if (state.choosing) return;
+    state.devices = new Map(devices.filter(({ deviceId }) => typeof deviceId === 'string' && deviceId)
+      .map((device) => [device.deviceId, device]));
+    if (state.devices.size && !state.chooseTimer) {
+      state.chooseTimer = setTimeout(() => {
+        state.chooseTimer = null;
+        if (state.devices.size) void choose(state);
+      }, 800);
+    }
+  });
+  wc.on('did-start-navigation', (_event, _url, sameDocument, isMainFrame) => {
+    if (pending && isMainFrame && !sameDocument) finish(pending);
+  });
+  wc.once('destroyed', () => { if (pending) finish(pending); });
+}
+
 function createMainWindow() {
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -447,6 +517,7 @@ function createMainWindow() {
     backgroundColor: '#ffffff',
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
+  registerTeacherBluetoothPicker(mainWindow);
   mainWindow.loadURL(localUrl('/teacher/'));
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     shell.openExternal(url);
