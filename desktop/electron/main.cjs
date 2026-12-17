@@ -445,7 +445,7 @@ function registerTeacherBluetoothPicker(win) {
       const actual = new URL(wc.getURL());
       const teacher = new URL(localUrl('/teacher/'));
       return actual.origin === teacher.origin &&
-        (actual.pathname === '/teacher/' || actual.pathname === '/teacher');
+        /^\/(?:lens|teacher)\/?$/.test(actual.pathname);
     } catch { return false; }
   }
   function finish(state, deviceId = '') {
@@ -519,8 +519,36 @@ function createMainWindow() {
   });
   registerTeacherBluetoothPicker(mainWindow);
   mainWindow.loadURL(localUrl('/teacher/'));
+  let glassesWindow = null;
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    let inApp = false;
+    try {
+      const target = new URL(url);
+      inApp = process.platform === 'win32' &&
+        target.origin === new URL(localUrl('/lens/')).origin &&
+        target.pathname === '/lens/' && target.searchParams.get('view') === 'glasses';
+    } catch { /* Ignore malformed window URLs. */ }
+    if (inApp) {
+      if (glassesWindow && !glassesWindow.isDestroyed()) {
+        glassesWindow.show();
+        glassesWindow.focus();
+      } else {
+        glassesWindow = new BrowserWindow({
+          parent: mainWindow,
+          width: 950,
+          height: 800,
+          title: 'K9 Glasses',
+          icon: iconPath(),
+          webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+        });
+        glassesWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+        registerTeacherBluetoothPicker(glassesWindow);
+        glassesWindow.once('closed', () => { glassesWindow = null; });
+        void glassesWindow.loadURL(localUrl('/lens/?view=glasses'));
+      }
+    } else {
+      shell.openExternal(url);
+    }
     return { action: 'deny' };
   });
   mainWindow.on('page-title-updated', (event) => event.preventDefault());
