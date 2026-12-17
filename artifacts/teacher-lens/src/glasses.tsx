@@ -116,6 +116,10 @@ const HEYCYAN_SERVICES = [
 const V03_DATA_SERVICE = "0000ae00-0000-1000-8000-00805f9b34fb";
 const HEYCYAN_NAMES = ["HeyCyan", "Hey Cyan", "W610", "W630", "W640", "W660", "M02S", "A02S", "AG08", "V03"];
 
+export function isWindowsGlassesClient() {
+  return !window.KobeNative && /Windows/i.test(navigator.userAgent);
+}
+
 function WindowsGlassesControl() {
   const bt = (navigator as Navigator & { bluetooth?: WindowsBluetooth }).bluetooth;
   const current = useRef<WindowsGlassesDevice | null>(null);
@@ -124,6 +128,7 @@ function WindowsGlassesControl() {
   const busy = useRef(false);
   const [working, setWorking] = useState(false);
   const [connected, setConnected] = useState(false);
+  const [found, setFound] = useState(false);
   const [status, setStatus] = useState("Turn on your glasses, then search for them.");
 
   useEffect(() => () => {
@@ -137,6 +142,7 @@ function WindowsGlassesControl() {
     const stillCurrent = () => attempt === generation.current;
     busy.current = true;
     setWorking(true);
+    setFound(false);
     setStatus("Choose your glasses in the Bluetooth picker.");
     try {
       const chosen = await bt.requestDevice({
@@ -147,6 +153,7 @@ function WindowsGlassesControl() {
         optionalServices: [...HEYCYAN_SERVICES, V03_DATA_SERVICE],
       });
       if (!stillCurrent()) return;
+      setFound(true);
       const gatt = chosen.gatt;
       if (!gatt) throw new Error("This device has no Bluetooth data connection.");
       current.current = chosen;
@@ -206,6 +213,13 @@ function WindowsGlassesControl() {
 
   return (
     <section aria-label="Windows glasses connection" className="glasses-control">
+      <h2>V03 Pro and HeyCyan glasses</h2>
+      <p>Turn on the glasses, then search and choose your pair. If the phone is connected to them, disconnect it first.</p>
+      <ol aria-label="Glasses setup progress" className="lens-pill-row">
+        <li className={found ? "lens-pill lens-pill-strong" : "lens-pill"}>1. Found: {found ? "Yes" : "Waiting"}</li>
+        <li className={connected ? "lens-pill lens-pill-strong" : "lens-pill"}>2. Connected: {connected ? "Yes" : "Not connected"}</li>
+        <li className="lens-pill">3. Photo received: Not available in this build</li>
+      </ol>
       <div className="glasses-row">
         {connected ? (
           <button className="lens-secondary" onClick={() => {
@@ -369,7 +383,7 @@ export function GlassesControl({
       void bridge.request("disconnect").catch(() => undefined);
     };
   }, []);
-  if (!window.KobeNative && /Windows/i.test(navigator.userAgent))
+  if (isWindowsGlassesClient())
     return <WindowsGlassesControl />;
   if (!window.KobeNative)
     return (
