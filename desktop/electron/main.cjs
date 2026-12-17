@@ -5,7 +5,7 @@
 // child process, and keeps it running from the system tray so classroom TVs,
 // Teacher Lens phones and parents on the school LAN can reach it.
 
-const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, WebContentsView, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, shell } = require('electron');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -521,36 +521,17 @@ function createMainWindow() {
   });
   registerTeacherBluetoothPicker(mainWindow);
   mainWindow.loadURL(localUrl('/teacher/'));
-  let glassesWindow = null;
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    let inApp = false;
     try {
       const target = new URL(url);
-      inApp = process.platform === 'win32' &&
-        target.origin === new URL(localUrl('/lens/')).origin &&
-        target.pathname === '/lens/' && target.searchParams.get('view') === 'glasses';
-    } catch { /* Ignore malformed window URLs. */ }
-    if (inApp) {
-      if (glassesWindow && !glassesWindow.isDestroyed()) {
-        glassesWindow.show();
-        glassesWindow.focus();
-      } else {
-        glassesWindow = new BrowserWindow({
-          parent: mainWindow,
-          width: 950,
-          height: 800,
-          title: 'K9 Glasses',
-          icon: iconPath(),
-          webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
-        });
-        glassesWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-        registerTeacherBluetoothPicker(glassesWindow);
-        glassesWindow.once('closed', () => { glassesWindow = null; });
-        void glassesWindow.loadURL(localUrl('/lens/?view=glasses'));
+      if (process.platform === 'win32' &&
+          target.origin === new URL(localUrl('/lens/')).origin &&
+          target.pathname === '/lens/' && target.searchParams.get('view') === 'glasses') {
+        openLocalGlassesTest();
+        return { action: 'deny' };
       }
-    } else {
-      shell.openExternal(url);
-    }
+    } catch { return { action: 'deny' }; }
+    shell.openExternal(url);
     return { action: 'deny' };
   });
   mainWindow.on('page-title-updated', (event) => event.preventDefault());
@@ -571,28 +552,130 @@ function createMainWindow() {
   });
 }
 
-let localDeviceWindow = null;
+let devicePanel = null;
+
+function readDeviceHistory() {
+  const file = path.join(USER_DATA, 'connected-device-history.json');
+  if (!fs.existsSync(file)) return [];
+  if (fs.statSync(file).size > 32768) throw new Error('Device history exceeds its storage limit');
+  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (!Array.isArray(data)) throw new Error('Invalid device history');
+  return data.filter(r => r && typeof r.key === 'string' && /^[a-f0-9]{64}$/.test(r.key) &&
+    typeof r.name === 'string' && r.name.length <= 60 &&
+    typeof r.firmware === 'string' && /^MOY-[A-Za-z0-9.-]{3,70}$/.test(r.firmware) &&
+    typeof r.lastConnected === 'string' && Number.isFinite(Date.parse(r.lastConnected))).slice(0, 16);
+}
+
+function historyForDisplay(rows) {
+  return rows.map(({ name, firmware, lastConnected }) => ({ name, firmware, lastConnected }));
+}
+
+function noteDeviceConnection(choice, firmware) {
+  if (!choice || typeof firmware !== 'string' || !/^MOY-[A-Za-z0-9.-]{3,70}$/.test(firmware)) {
+    throw new Error('A verified device connection is required');
+  }
+  const key = crypto.createHash('sha256').update('k9-device-history-v1\0' + choice.deviceId).digest('hex');
+  const rows = [{ key, name: choice.name, firmware, lastConnected: new Date().toISOString() },
+    ...readDeviceHistory().filter(row => row.key !== key)].slice(0, 16);
+  const file = path.join(USER_DATA, 'connected-device-history.json');
+  const temporary = file + '.new-' + crypto.randomUUID();
+  fs.writeFileSync(temporary, JSON.stringify(rows), { mode: 0o600, flag: 'wx' });
+  try { fs.renameSync(temporary, file); }
+  finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); }
+  return historyForDisplay(rows);
+}
+
 function openLocalGlassesTest() {
   if (process.platform !== 'win32' || !mainWindow || mainWindow.isDestroyed()) return;
-  if (localDeviceWindow && !localDeviceWindow.isDestroyed()) {
-    localDeviceWindow.show();
-    localDeviceWindow.focus();
+  if (devicePanel && !devicePanel.webContents.isDestroyed()) {
+    devicePanel.webContents.focus();
     return;
   }
+  const host = mainWindow;
   const file = path.join(__dirname, 'glasses-device-test.html');
-  localDeviceWindow = new BrowserWindow({
-    parent: mainWindow,
-    width: 720,
-    height: 580,
-    title: 'K9 Glasses Test',
-    icon: iconPath(),
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, partition: 'k9-local-device-test' },
+  const exact = pathToFileURL(file).href;
+  const panel = new WebContentsView({ webPreferences: {
+    contextIsolation: true, nodeIntegration: false, sandbox: true,
+    partition: 'k9-local-device-panel', preload: path.join(__dirname, 'glasses-device-preload.cjs'),
+  } });
+  devicePanel = panel;
+  const wc = panel.webContents;
+  let pending = null;
+  let lastChoice = null;
+  let closed = false;
+  const valid = event => event.sender === wc && event.senderFrame &&
+    !event.senderFrame.parent && event.senderFrame.url === exact && devicePanel === panel;
+  const send = rows => { if (!wc.isDestroyed() && wc.getURL() === exact) wc.send('k9-devices-results', rows); };
+  function finish(choice) {
+    if (!pending) return;
+    const state = pending;
+    pending = null;
+    clearTimeout(state.timer);
+    if (choice) lastChoice = choice;
+    send(null);
+    if (!wc.isDestroyed()) state.callback(choice?.deviceId || '');
+  }
+  wc.on('select-bluetooth-device', (event, devices, callback) => {
+    event.preventDefault();
+    if (devicePanel !== panel || wc.getURL() !== exact) { callback(''); return; }
+    if (!pending) {
+      lastChoice = null;
+      pending = { callback, options: new Map(), keys: new Map(), timer: setTimeout(() => finish(null), 25000) };
+    }
+    const state = pending;
+    state.callback = callback;
+    const candidates = devices.filter(d => typeof d.deviceId === 'string' && d.deviceId &&
+      typeof d.deviceName === 'string' && /^(V03|AG08)/i.test(d.deviceName.trim())).slice(0, 8);
+    state.options = new Map(candidates.map(d => {
+      if (!state.keys.has(d.deviceId)) state.keys.set(d.deviceId, crypto.randomUUID());
+      const name = d.deviceName.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ').trim().slice(0, 60);
+      return [state.keys.get(d.deviceId), { name, deviceId: d.deviceId }];
+    }));
+    send(Array.from(state.options, ([key, d]) => ({ key, name: d.name })));
   });
-  localDeviceWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  localDeviceWindow.webContents.on('will-navigate', (event) => event.preventDefault());
-  registerTeacherBluetoothPicker(localDeviceWindow, pathToFileURL(file).href);
-  localDeviceWindow.once('closed', () => { localDeviceWindow = null; });
-  void localDeviceWindow.loadFile(file);
+  const onChoose = (event, key) => {
+    if (!valid(event) || !pending) return;
+    if (key === null) finish(null);
+    else if (typeof key === 'string' && pending.options.has(key)) finish(pending.options.get(key));
+  };
+  const resize = () => {
+    if (host.isDestroyed()) return;
+    const [width, height] = host.getContentSize();
+    panel.setBounds({ x: 0, y: 0, width, height });
+  };
+  const clean = () => {
+    if (closed) return;
+    closed = true;
+    finish(null);
+    host.removeListener('resize', resize);
+    host.removeListener('closed', clean);
+    ipcMain.removeListener('k9-devices-choose', onChoose);
+    ipcMain.removeListener('k9-devices-back', onBack);
+    ipcMain.removeHandler('k9-devices-history');
+    ipcMain.removeHandler('k9-devices-record');
+    if (devicePanel === panel) devicePanel = null;
+    if (!host.isDestroyed()) host.contentView.removeChildView(panel);
+    if (!wc.isDestroyed()) wc.close({ waitForBeforeUnload: false });
+    if (!host.isDestroyed()) host.webContents.focus();
+  };
+  const onBack = event => { if (valid(event)) clean(); };
+  ipcMain.on('k9-devices-choose', onChoose);
+  ipcMain.on('k9-devices-back', onBack);
+  ipcMain.handle('k9-devices-history', event => {
+    if (!valid(event)) throw new Error('Device history is local to the K9 panel');
+    return historyForDisplay(readDeviceHistory());
+  });
+  ipcMain.handle('k9-devices-record', (event, firmware) => {
+    if (!valid(event)) throw new Error('Device history is local to the K9 panel');
+    return noteDeviceConnection(lastChoice, firmware);
+  });
+  wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+  wc.on('will-navigate', event => event.preventDefault());
+  host.once('closed', clean);
+  host.on('resize', resize);
+  host.contentView.addChildView(panel);
+  resize();
+  void wc.loadFile(file).then(() => { if (!wc.isDestroyed()) wc.focus(); }, clean);
 }
 
 function showMainWindow() {
@@ -625,7 +708,7 @@ async function showAdminLogin() {
 function k9MenuItems() {
   return [
     { label: 'Open Teacher Dashboard', click: showMainWindow },
-    ...(process.platform === 'win32' ? [{ label: 'Test glasses (no sign-in)', click: openLocalGlassesTest }] : []),
+    ...(process.platform === 'win32' ? [{ label: 'Connected devices', click: openLocalGlassesTest }] : []),
     { label: 'Open Parent Portal in Browser', click: () => shell.openExternal(lanUrl('/parent/')) },
     { type: 'separator' },
     { label: 'Copy Classroom TV Link', click: () => copyLink(lanUrl(`/tv/?key=${secrets.kioskSecret}`), 'Classroom TV link') },
