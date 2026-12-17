@@ -89,6 +89,139 @@ export function speakThroughGlasses(text: string): boolean {
   return true;
 }
 
+
+/** Device permission and selection stay in the browser's Bluetooth picker. */
+type WindowsGlassesDevice = EventTarget & {
+  name?: string;
+  gatt?: {
+    connected: boolean;
+    connect(): Promise<{ getPrimaryService(uuid: string): Promise<unknown> }>;
+    disconnect(): void;
+  };
+};
+type WindowsBluetooth = {
+  requestDevice(options: {
+    filters: Array<{ namePrefix: string } | { services: string[] }>;
+    optionalServices: string[];
+  }): Promise<WindowsGlassesDevice>;
+};
+
+// Publicly documented identifiers for two HeyCyan-compatible BLE families.
+// A name match only makes a device discoverable: require an actual service.
+const HEYCYAN_SERVICES = [
+  "de5bf728-d711-4e47-af26-65e3012a5dc7",
+  "7905fff0-b5ce-4e99-a40f-4b1e122d00d0",
+];
+const HEYCYAN_NAMES = ["HeyCyan", "Hey Cyan", "W610", "W630", "W640", "W660", "M02S", "A02S"];
+
+function WindowsGlassesControl() {
+  const bt = (navigator as Navigator & { bluetooth?: WindowsBluetooth }).bluetooth;
+  const current = useRef<WindowsGlassesDevice | null>(null);
+  const dispose = useRef<(() => void) | null>(null);
+  const generation = useRef(0);
+  const busy = useRef(false);
+  const [working, setWorking] = useState(false);
+  const [connected, setConnected] = useState(false);
+  const [status, setStatus] = useState("Turn on your glasses, then search for them.");
+
+  useEffect(() => () => {
+    generation.current++;
+    dispose.current?.();
+  }, []);
+
+  async function search() {
+    if (!bt || busy.current || current.current) return;
+    const attempt = ++generation.current;
+    const stillCurrent = () => attempt === generation.current;
+    busy.current = true;
+    setWorking(true);
+    setStatus("Choose your glasses in the Bluetooth picker.");
+    try {
+      const chosen = await bt.requestDevice({
+        filters: [
+          ...HEYCYAN_NAMES.map((namePrefix) => ({ namePrefix })),
+          ...HEYCYAN_SERVICES.map((uuid) => ({ services: [uuid] })),
+        ],
+        optionalServices: HEYCYAN_SERVICES,
+      });
+      if (!stillCurrent()) return;
+      const gatt = chosen.gatt;
+      if (!gatt) throw new Error("This device has no Bluetooth data connection.");
+      current.current = chosen;
+      const lost = () => {
+        if (current.current !== chosen || !stillCurrent()) return;
+        if (busy.current) return; // The in-flight connection verifies gatt.connected.
+        dispose.current?.();
+        setConnected(false);
+        setStatus("Glasses disconnected. Search again to reconnect.");
+      };
+      chosen.addEventListener("gattserverdisconnected", lost);
+      dispose.current = () => {
+        chosen.removeEventListener("gattserverdisconnected", lost);
+        current.current = null;
+        dispose.current = null;
+        try { gatt.disconnect(); } catch { /* Already disconnected. */ }
+      };
+      setStatus("Checking the glasses connection…");
+      const server = await gatt.connect();
+      if (!stillCurrent()) {
+        gatt.disconnect();
+        return;
+      }
+      let supported = false;
+      for (const uuid of HEYCYAN_SERVICES) {
+        if (!stillCurrent()) return;
+        try {
+          await server.getPrimaryService(uuid);
+          supported = true;
+          break;
+        } catch { /* Try the other documented service. */ }
+      }
+      if (!stillCurrent()) return;
+      if (!gatt.connected) throw new Error("Bluetooth disconnected. Search again.");
+      if (!supported) throw new Error("No supported HeyCyan Bluetooth service found on this model.");
+      setConnected(true);
+      setStatus(`${chosen.name || "HeyCyan glasses"} connected over Bluetooth. The glasses camera is not enabled in this Windows build.`);
+    } catch (error) {
+      if (!stillCurrent()) return;
+      dispose.current?.();
+      setConnected(false);
+      if (error instanceof DOMException && error.name === "NotFoundError") {
+        setStatus("No glasses selected. Turn them on, disconnect from the phone if needed, and search again.");
+      } else {
+        setStatus(error instanceof Error ? error.message : "Could not connect to the glasses.");
+      }
+    } finally {
+      if (stillCurrent()) {
+        busy.current = false;
+        setWorking(false);
+      }
+    }
+  }
+
+  return (
+    <section aria-label="Windows glasses connection" className="glasses-control">
+      <div className="glasses-row">
+        {connected ? (
+          <button className="lens-secondary" onClick={() => {
+            dispose.current?.();
+            setConnected(false);
+            setStatus("Glasses disconnected.");
+          }}>Disconnect glasses</button>
+        ) : (
+          <button className="lens-secondary" disabled={working || !bt || !window.isSecureContext}
+            onClick={() => void search()}>
+            {working ? "Connecting…" : "Search for HeyCyan glasses"}
+          </button>
+        )}
+      </div>
+      <div role="status" className="glasses-status">
+        {bt && window.isSecureContext ? status : "Open Teacher Lens in Chrome or Edge using HTTPS or localhost for Bluetooth."}
+      </div>
+    </section>
+  );
+}
+
 export function GlassesControl({
   onSource,
 }: {
@@ -231,6 +364,8 @@ export function GlassesControl({
       void bridge.request("disconnect").catch(() => undefined);
     };
   }, []);
+  if (!window.KobeNative && /Windows/i.test(navigator.userAgent))
+    return <WindowsGlassesControl />;
   if (!window.KobeNative)
     return (
       <div className="glasses-hint">
