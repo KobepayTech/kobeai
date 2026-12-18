@@ -74,6 +74,7 @@ export function Planning({auth,draft}:Props) {
 }
 
 export function Screen({auth,initial=""}:{auth:TeacherAuth;initial?:string}) {
+  const [editing,setEditing]=useState(false);
   const [content,setContent]=useState(initial);
   const [code,setCode]=useState("");
   const [slide,setSlide]=useState("");
@@ -97,13 +98,15 @@ export function Screen({auth,initial=""}:{auth:TeacherAuth;initial?:string}) {
       <input placeholder="One-time code" maxLength={10} value={code} onChange={e=>setCode(e.target.value.trim())}/>
       <button disabled={busy||code.length!==10} onClick={()=>void send(true)}>Open on this screen</button>
     </details>}
-    <details><summary>Prepare a slide</summary>
+    <details onToggle={event=>setEditing(event.currentTarget.open)}><summary>Prepare a slide</summary>
+      {editing&&<>
       <p>Only include classroom material. Remove names, marks and answer keys before sharing.</p>
       <textarea rows={6} maxLength={5000} value={content} onChange={e=>{setContent(e.target.value);setStatus("");}}/>
       <div className="k9-row">
         <button disabled={!content.trim()} onClick={()=>setSlide(content)}>Present here</button>
         <button disabled={busy||!content.trim()||content.length>5000} onClick={()=>void send(false)}>Create TV code</button>
       </div>
+      </>}
     </details>
     <p role="status">{status}</p>
     {slide&&<div className="k9-display" ref={display}>
