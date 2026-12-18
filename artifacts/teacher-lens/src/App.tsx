@@ -1450,7 +1450,9 @@ export function App() {
           </div>
         )}
       </div>
-      <div className="k9-guide" role="status">{glassesSource && preview && glassesConnected ? "Last still · " : ""}{guide || (mode==="mark"?"Keep the entire page visible":"Position the student in view")}</div>
+      <div className="k9-guide" role="status">{glassesSource && preview && glassesConnected ? "Last still · " : ""}{mode==="mark" && !autoCapture
+        ? "Automatic capture is off. Tap the shutter to take a photo."
+        : guide || (mode==="mark"?"Keep the entire page visible":"Position the student in view")}</div>
       {mode==="mark" && !workspaceOpen && !connectionsOpen && !markOpen && <CameraTools
         key={profile+activeExamId} auth={auth} take={take} profile={profile} pause={setToolsOpen}
         save={async blob=>{
