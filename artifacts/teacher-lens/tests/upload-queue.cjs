@@ -177,7 +177,7 @@ async function captureWhileDown(page, server) {
 
     server.mode = "up";
     await page.getByRole("button", { name: "Try now" }).click();
-    await page.getByText(/Student lookup · completed/).waitFor();
+    await page.getByText(/Student lookup · uploaded/).waitFor();
     await page.getByText(/#501/).waitFor();
     assert.equal(server.processed.size, 1, "the frame reached the server once");
     assert.ok(server.attempts.length >= 2, "it was attempted during the outage and again after");
@@ -203,7 +203,7 @@ async function captureWhileDown(page, server) {
     server.mode = "up";
     await page.reload();
     await openActivity(page);
-    await page.getByText(/Student lookup · completed/).waitFor();
+    await page.getByText(/Student lookup · uploaded/).waitFor();
     assert.deepEqual([...server.processed.keys()], [before.id], "the stored frame, under its original capture id");
   });
 
@@ -221,7 +221,7 @@ async function captureWhileDown(page, server) {
     assert.equal(server.processed.size, 0);
     // …and then the Wi-Fi comes back while the app is simply left open.
     server.mode = "up";
-    await page.getByText(/Student lookup · completed/).waitFor({ timeout: 45_000 });
+    await page.getByText(/Student lookup · uploaded/).waitFor({ timeout: 45_000 });
     assert.equal(server.processed.size, 1);
     assert.equal(server.detail.at(-1).sessionId, "10", "sent under the session it finally obtained");
   });
@@ -264,12 +264,27 @@ async function captureWhileDown(page, server) {
 
     server.mode = "up";
     await page.getByRole("button", { name: "Retry", exact: true }).click();
-    await page.getByText(/Student lookup · completed/).waitFor();
+    await page.getByText(/Student lookup · uploaded/).waitFor();
   });
 
   await scenario("replayed exam frames keep their exam and capture time", async (page, server) => {
     await signedIn(page, ASHA);
     await page.addInitScript(() => {
+      // Hold each printed page still until the teacher turns it. Chromium's
+      // animated test pattern has neither text nor a stable page.
+      navigator.mediaDevices.getUserMedia=async()=>{
+        const page=document.createElement("canvas");
+        page.width=640;page.height=480;
+        const c=page.getContext("2d");
+        const draw=(offset)=>{
+          c.fillStyle="white";c.fillRect(0,0,640,480);
+          c.fillStyle="black";c.font="bold 23px sans-serif";
+          for(let n=0;n<12;n++) c.fillText((n+1)+". Solve   "+(2+n)+"x + 11 = 25",20+offset,42+n*34);
+        };
+        draw(0);
+        window.turnTestPage=()=>draw(240);
+        return page.captureStream(10);
+      };
       if (!sessionStorage.getItem("exam-seeded")) {
         localStorage.setItem("k9-lens.exam", "41");
         sessionStorage.setItem("exam-seeded", "1");
@@ -277,9 +292,13 @@ async function captureWhileDown(page, server) {
     });
     server.mode = "down";
     await page.goto(BASE);
-    await page.getByRole("button", { name: /Mark a paper/ }).click();
+    await page.getByRole("button", { name: /Start marking/ }).click();
     // Continuous marking photographs the paper on its own while the server is away.
     await page.waitForFunction(() => document.querySelector("video")?.videoWidth > 0);
+    await page.getByText(/1 photo saved on this phone, waiting to upload/).waitFor({timeout:15000});
+    await page.getByText(/No change detected/).waitFor();
+    assert.equal((await stored(page)).length,1,"one stable page queues one automatic capture");
+    await page.evaluate(()=>window.turnTestPage());
     await page.getByText(/[2-9] photos saved on this phone, waiting to upload/).waitFor({ timeout: 20_000 });
     const queued = (await stored(page)).filter((f) => f.mode === "mark");
     assert.ok(queued.length >= 2);
@@ -293,7 +312,7 @@ async function captureWhileDown(page, server) {
     server.mode = "up";
     await page.reload();
     await openActivity(page);
-    await page.getByText(/Paper reading · completed/).first().waitFor();
+    await page.getByText(/Paper reading · uploaded/).first().waitFor();
     await page.waitForFunction(async () => {
       const open = indexedDB.open("k9-lens-uploads");
       const db = await new Promise((resolve) => (open.onsuccess = () => resolve(open.result)));
@@ -359,7 +378,7 @@ async function captureWhileDown(page, server) {
     const processedBeforeShutter = server.processed.size;
     const attemptsBeforeShutter = server.attempts.length;
     await shutter(page);
-    await page.getByText(/K9 is reading the marked paper/).waitFor({ timeout: 15_000 });
+    await page.getByText(/Photo accepted by the school server/).waitFor({ timeout: 15_000 });
     await sleep(4000);
     assert.equal(server.processed.size - processedBeforeShutter, 1, "one tap, one additional photograph");
     assert.equal(server.attempts.length - attemptsBeforeShutter, 1, "shutter produces one new upload");
@@ -379,7 +398,7 @@ async function captureWhileDown(page, server) {
     await page.getByRole("button", { name: "Mark paper", exact: true }).click();
     await page.getByLabel("Marking for").selectOption("42");
     await shutter(page);
-    await page.getByText(/K9 is reading the marked paper/).waitFor({ timeout: 15_000 });
+    await page.getByText(/Photo accepted by the school server/).waitFor({ timeout: 15_000 });
     await sleep(3000);
     assert.equal(server.detail.at(-1)?.examId, "42", "capture is tied to the teacher's selected exam");
     assert.equal(server.attempts.at(-1)?.mode, "mark");
@@ -429,7 +448,7 @@ async function captureWhileDown(page, server) {
     server.attempts.length = 0;
     await signIn("asha@school.tz");
     await openActivity(page);
-    await page.getByText(/Student lookup · completed/).waitFor();
+    await page.getByText(/Student lookup · uploaded/).waitFor();
     assert.deepEqual(server.attempts, [{ captureId: ashasFrame.id, auth: `Bearer ${ASHA}`, mode: "lookup" }]);
   });
 
