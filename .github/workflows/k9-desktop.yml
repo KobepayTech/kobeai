@@ -7,6 +7,7 @@ on:
       - "codex/k9-windows-heycyan-connection"
       - "codex/k9-glasses-workspace"
       - "codex/k9-teacher-pilot-preview"
+      - "codex/k9-cyanbridge-photo-pilot"
     tags:
       - "k9-v*"
 

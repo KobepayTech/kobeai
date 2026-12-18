@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { School } from "lucide-react";
+import k9Mark from "../../../../desktop/electron/assets/icon.png";
 import { useToast } from "@/hooks/use-toast";
 import { apiGet } from "@/lib/api";
 
@@ -43,8 +43,8 @@ export default function Login() {
   const form = useForm<LoginForm>({
     resolver: zodResolver(loginSchema),
     defaultValues: {
-      email: "teacher@school.tz",
-      password: "teacher123",
+      email: "",
+      password: "",
     },
   });
 
@@ -77,9 +77,7 @@ export default function Login() {
 
       <Card className="w-full max-w-md relative z-10 border-border/50 shadow-xl">
         <CardHeader className="space-y-3 text-center pb-6">
-          <div className="mx-auto w-12 h-12 bg-primary/10 flex items-center justify-center rounded-xl mb-2">
-            <School className="h-6 w-6 text-primary" />
-          </div>
+          <img src={k9Mark} alt="K9" className="mx-auto w-14 h-14 object-contain mb-2" />
           <CardTitle className="text-2xl font-bold tracking-tight">KobeAI Teacher</CardTitle>
           <CardDescription className="text-muted-foreground">
             Sign in to your command center
@@ -92,6 +90,7 @@ export default function Login() {
               <Input
                 id="email"
                 type="email"
+                autoComplete="username"
                 {...form.register("email")}
                 placeholder="name@school.tz"
                 className="bg-card"
@@ -106,6 +105,7 @@ export default function Login() {
               <Input
                 id="password"
                 type="password"
+                autoComplete="current-password"
                 {...form.register("password")}
                 className="bg-card"
               />

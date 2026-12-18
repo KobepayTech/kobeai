@@ -91,11 +91,23 @@ export function speakThroughGlasses(text: string): boolean {
 
 
 /** Device permission and selection stay in the browser's Bluetooth picker. */
+type MoYoungGattCharacteristic = EventTarget & {
+  value?: DataView;
+  startNotifications(): Promise<unknown>;
+  stopNotifications(): Promise<unknown>;
+  writeValueWithoutResponse(bytes: Uint8Array<ArrayBuffer>): Promise<unknown>;
+};
+type WindowsGlassesService = {
+  getCharacteristic(uuid: string): Promise<MoYoungGattCharacteristic>;
+};
+type WindowsGlassesServer = {
+  getPrimaryService(uuid: string): Promise<WindowsGlassesService>;
+};
 type WindowsGlassesDevice = EventTarget & {
   name?: string;
   gatt?: {
     connected: boolean;
-    connect(): Promise<{ getPrimaryService(uuid: string): Promise<unknown> }>;
+    connect(): Promise<WindowsGlassesServer>;
     disconnect(): void;
   };
 };
@@ -112,8 +124,58 @@ const HEYCYAN_SERVICES = [
   "de5bf728-d711-4e47-af26-65e3012a5dc7",
   "7905fff0-b5ce-4e99-a40f-4b1e122d00d0",
 ];
-// Observed on the physical V03 Pro. Only verify it on named V03/AG08 devices.
-const V03_DATA_SERVICE = "0000ae00-0000-1000-8000-00805f9b34fb";
+// Physical V03 Pro firmware MOY-A253-0.1.2 replied on FE10 to a read-only FE11 query.
+const moYoungUuid = (short: string) => `0000${short}-0000-1000-8000-00805f9b34fb`;
+const MOYOUNG_SERVICE = moYoungUuid("fea8");
+const MOYOUNG_VERSION_QUERY = [0x4d, 0x59, 4, 0, 1, 0, 8, 0, 24, 0] as const;
+
+async function identifyMoYoung(service: WindowsGlassesService): Promise<string> {
+  const [notify, write] = await Promise.all([
+    service.getCharacteristic(moYoungUuid("fe10")),
+    service.getCharacteristic(moYoungUuid("fe11")),
+  ]);
+  let pending: number[] = [];
+  let listener: EventListener | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const response = new Promise<string | null>((resolve) => {
+      timer = setTimeout(() => resolve(null), 7000);
+      listener = () => {
+        const value = notify.value;
+        if (!value || value.byteLength > 518) return;
+        if (pending.length + value.byteLength > 1036) pending = [];
+        pending.push(...new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+        while (pending.length >= 6) {
+          const length = pending[2] + pending[3] * 256;
+          if (pending[0] !== 0x4d || pending[1] !== 0x59 || length > 512) {
+            pending = [];
+            return;
+          }
+          if (pending.length < length + 6) return;
+          const frame = pending.splice(0, length + 6);
+          if (frame[4] !== 1 || frame[5] !== 0) continue;
+          const payload = frame.slice(6);
+          // Proto2: version kind may be omitted if zero; field 2 is the firmware.
+          const start = payload[0] === 8 && payload[1] === 0 ? 2 : 0;
+          const size = payload[start + 1];
+          if (payload[start] !== 18 || !size || size > 78 || start + 2 + size > payload.length) continue;
+          const label = String.fromCharCode(...payload.slice(start + 2, start + 2 + size));
+          if (/^MOY-[A-Za-z0-9.-]{3,70}$/.test(label)) resolve(label);
+        }
+      };
+      notify.addEventListener("characteristicvaluechanged", listener);
+    });
+    await notify.startNotifications();
+    await write.writeValueWithoutResponse(new Uint8Array(MOYOUNG_VERSION_QUERY));
+    const firmware = await response;
+    if (!firmware) throw new Error("The MoYoung glasses did not answer. Wake them and disconnect them from your phone.");
+    return firmware;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (listener) notify.removeEventListener("characteristicvaluechanged", listener);
+    void notify.stopNotifications().catch(() => {});
+  }
+}
 const HEYCYAN_NAMES = ["HeyCyan", "Hey Cyan", "W610", "W630", "W640", "W660", "M02S", "A02S", "AG08", "V03"];
 
 export function isWindowsGlassesClient() {
@@ -129,6 +191,7 @@ function WindowsGlassesControl() {
   const [working, setWorking] = useState(false);
   const [connected, setConnected] = useState(false);
   const [found, setFound] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const [status, setStatus] = useState("Turn on your glasses, then search for them.");
 
   useEffect(() => () => {
@@ -150,19 +213,71 @@ function WindowsGlassesControl() {
           ...HEYCYAN_NAMES.map((namePrefix) => ({ namePrefix })),
           ...HEYCYAN_SERVICES.map((uuid) => ({ services: [uuid] })),
         ],
-        optionalServices: [...HEYCYAN_SERVICES, V03_DATA_SERVICE],
+        optionalServices: [...HEYCYAN_SERVICES, MOYOUNG_SERVICE],
       });
       if (!stillCurrent()) return;
       setFound(true);
       const gatt = chosen.gatt;
       if (!gatt) throw new Error("This device has no Bluetooth data connection.");
       current.current = chosen;
-      const lost = () => {
-        if (current.current !== chosen || !stillCurrent()) return;
-        if (busy.current) return; // The in-flight connection verifies gatt.connected.
-        dispose.current?.();
+      const isMoYoungCandidate = /^(V03|AG08)/i.test(chosen.name ?? "");
+      const verify = async () => {
+        const server = await gatt.connect();
+        if (!stillCurrent()) { gatt.disconnect(); return null; }
+        if (isMoYoungCandidate) {
+          const service = await server.getPrimaryService(MOYOUNG_SERVICE).catch(() => null);
+          if (service) {
+            const version = await identifyMoYoung(service);
+            if (!gatt.connected) throw new Error("The MoYoung Bluetooth link dropped.");
+            return `MoYoung Bluetooth control confirmed · ${version}. Photo import is not enabled in this build.`;
+          }
+        }
+        for (const uuid of HEYCYAN_SERVICES) {
+          if (!stillCurrent()) { gatt.disconnect(); return null; }
+          const service = await server.getPrimaryService(uuid).catch(() => null);
+          if (service && gatt.connected) {
+            return `${chosen.name || "HeyCyan glasses"} connected over Bluetooth. Photo import is not enabled in this build.`;
+          }
+        }
+        throw new Error("No supported camera-control service was found on this pair.");
+      };
+      const lost = async () => {
+        if (current.current !== chosen || !stillCurrent() || busy.current) return;
         setConnected(false);
-        setStatus("Glasses disconnected. Search again to reconnect.");
+        if (!isMoYoungCandidate) {
+          dispose.current?.();
+          setStatus("Glasses disconnected. Search again to reconnect.");
+          return;
+        }
+        busy.current = true;
+        setReconnecting(true);
+        setStatus("Bluetooth dropped. Reconnecting to your selected glasses…");
+        try {
+          for (const delay of [1000, 2500, 5000]) {
+            await new Promise<void>((resolve) => setTimeout(resolve, delay));
+            if (!stillCurrent() || current.current !== chosen) return;
+            try {
+              const label = await verify();
+              if (!stillCurrent()) return;
+              if (label && gatt.connected) {
+                setConnected(true);
+                setStatus(label);
+                return;
+              }
+            } catch {
+              if (!stillCurrent()) return;
+              try { gatt.disconnect(); } catch { /* Already disconnected. */ }
+            }
+          }
+          if (!stillCurrent()) return;
+          dispose.current?.();
+          setStatus("Glasses didn’t reconnect. Wake them, disconnect from your phone, then search again.");
+        } finally {
+          if (stillCurrent()) {
+            busy.current = false;
+            setReconnecting(false);
+          }
+        }
       };
       chosen.addEventListener("gattserverdisconnected", lost);
       dispose.current = () => {
@@ -172,28 +287,11 @@ function WindowsGlassesControl() {
         try { gatt.disconnect(); } catch { /* Already disconnected. */ }
       };
       setStatus("Checking the glasses connection…");
-      const server = await gatt.connect();
-      if (!stillCurrent()) {
-        gatt.disconnect();
-        return;
-      }
-      let supported = false;
-      const services = /^(V03|AG08)/i.test(chosen.name ?? "")
-        ? [V03_DATA_SERVICE, ...HEYCYAN_SERVICES]
-        : HEYCYAN_SERVICES;
-      for (const uuid of services) {
-        if (!stillCurrent()) return;
-        try {
-          await server.getPrimaryService(uuid);
-          supported = true;
-          break;
-        } catch { /* Try the other documented service. */ }
-      }
+      const label = await verify();
       if (!stillCurrent()) return;
-      if (!gatt.connected) throw new Error("Bluetooth disconnected. Search again.");
-      if (!supported) throw new Error("No supported HeyCyan Bluetooth service found on this model.");
+      if (!label || !gatt.connected) throw new Error("Bluetooth disconnected. Search again.");
       setConnected(true);
-      setStatus(`${chosen.name || "HeyCyan glasses"} connected over Bluetooth. The glasses camera is not enabled in this Windows build.`);
+      setStatus(label);
     } catch (error) {
       if (!stillCurrent()) return;
       dispose.current?.();
@@ -221,16 +319,19 @@ function WindowsGlassesControl() {
         <li className="lens-pill">3. Photo received: Not available in this build</li>
       </ol>
       <div className="glasses-row">
-        {connected ? (
+        {connected || reconnecting ? (
           <button className="lens-secondary" onClick={() => {
+            generation.current++;
             dispose.current?.();
+            busy.current = false;
+            setReconnecting(false);
             setConnected(false);
             setStatus("Glasses disconnected.");
           }}>Disconnect glasses</button>
         ) : (
           <button className="lens-secondary" disabled={working || !bt || !window.isSecureContext}
             onClick={() => void search()}>
-            {working ? "Connecting…" : "Search for HeyCyan glasses"}
+            {working ? "Connecting…" : "Search for glasses"}
           </button>
         )}
       </div>
