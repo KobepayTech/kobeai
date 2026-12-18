@@ -32,6 +32,20 @@ button:disabled{opacity:.48;cursor:default}.secondary,#disconnect{background:#ed
 #history li{border-bottom:1px solid #e7eee9}#history li:last-child{border-bottom:0}
 .note{margin:15px 2px 0;color:#658277;font-size:12px}
 @media(max-width:770px){main{padding:20px}.layout{grid-template-columns:1fr}.device-visual{min-height:0}canvas{height:180px}}
+.top,.brand,.device-title,.visual-controls label{flex-wrap:wrap}
+.layout>*,.stack,.brand>div,.top>*,.visual-controls>*{min-width:0;max-width:100%}
+main{overflow-wrap:anywhere}
+button,#choices button{max-width:100%;white-space:normal;line-height:1.35}
+@media(max-width:770px){
+  .layout,.stack{grid-template-columns:minmax(0,1fr)}
+  .layout>.stack{grid-row:1}
+  .device-visual{padding:16px}
+}
+@media(max-width:420px){
+  main{padding:14px}.top{gap:12px}.card-inner{padding:16px}
+  .actions button{flex:1 1 100%;min-height:44px}
+  .visual-controls input{width:min(130px,44vw)}
+}
 </style>
 <main>
   <header class="top">
