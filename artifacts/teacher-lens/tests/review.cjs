@@ -60,10 +60,10 @@ function school() {
           response: {
             student_name: "John Doe",
             student_code: "TEST001",
-            total_marks_awarded: 2,
+            total_marks_awarded: 4,
             items: [
-              { question_number: 1, is_correct: true, marks_awarded: 2, marks_possible: 2, student_answer: "x = 6" },
-              { question_number: 2, is_correct: false, marks_awarded: 0, marks_possible: 2, student_answer: "4/12" },
+              { question_number: 1, is_correct: true, marks_awarded: 4, marks_possible: 5, student_answer: "x = 6" },
+              { question_number: 2, is_correct: false, marks_awarded: 0, marks_possible: 5, student_answer: "4/12" },
             ],
           },
         },
@@ -171,6 +171,10 @@ function school() {
 
     // The teacher corrects question 2, then saves — tapping twice.
     await page.locator(".mark-item").nth(1).getByPlaceholder("Marks given").fill("1");
+    await save(page).click();
+    await page.getByText(/Questions add up to 5 \/ 10/).waitFor();
+    assert.equal(server.saves.length,0,"a conflicting total must not be submitted");
+    await page.getByPlaceholder("Paper total").fill("5");
     await save(page).dblclick();
     await page.getByText(/Saved for Joan Doe: 5\/10 \(50%\)\./).waitFor();
     assert.equal(server.saves.length, 1, "a double tap sends one save");

@@ -109,7 +109,16 @@ const assert = require("node:assert/strict");
     });
   });
   await page.goto("http://127.0.0.1:5178");
-  await page.getByText("Biology", { exact: true }).waitFor();
+  await page.locator(".teacher-period").getByText("Biology", { exact: true }).waitFor();
+  const originalViewport=page.viewportSize();
+  for(const width of [320,375,430,780,1024]){
+    await page.setViewportSize({width,height:812});
+    const clipped=await page.evaluate(()=>Array.from(document.querySelectorAll(
+      ".teacher-workspace, .teacher-nav, .teacher-nav button, .teacher-actions button, .teacher-hero, .teacher-device-copy"
+    )).filter(el=>el.clientWidth && el.scrollWidth>el.clientWidth+2).map(el=>el.className||el.textContent));
+    assert.deepEqual(clipped,[], "Horizontal overflow at "+width+"px");
+  }
+  if(originalViewport) await page.setViewportSize(originalViewport);
   assert.equal(
     await page.evaluate(() => window.cameraCalls),
     0,
