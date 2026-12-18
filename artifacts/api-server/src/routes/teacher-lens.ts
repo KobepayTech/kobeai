@@ -1,3 +1,5 @@
+import { checkMarks } from "../lib/check-marks";
+import { ensureLearningPacks } from "../lib/learning-packs";
 import express, { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -29,7 +31,7 @@ import {
 import { logger } from "../lib/logger";
 import { ingestGradedPaper, studentSkillProfile } from "../lib/skill-engine";
 import { recordCameraMarkedPaper } from "../lib/exam-vision";
-import { getClassExamGaps, ensureExamSummaryTable } from "../lib/exam-summary";
+import { getClassExamGaps } from "../lib/exam-summary";
 import {
   announceResult,
   ensureResultsTables,
@@ -58,6 +60,12 @@ let tablesReady: Promise<void> | null = null;
 function ensureTables(): Promise<void> {
   if (!tablesReady) {
     tablesReady = (async () => {
+      await pool.query(`CREATE TABLE IF NOT EXISTS k9_curriculum (
+        teacher INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        cohort TEXT NOT NULL, subject TEXT NOT NULL, topic TEXT NOT NULL,
+        stage TEXT NOT NULL CHECK(stage IN ('Planned','Taught','Revisit','Mastered')),
+        changed TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY(teacher,cohort,subject,topic))`);
       await pool.query(`
         CREATE TABLE IF NOT EXISTS teacher_lens_sessions (
           id SERIAL PRIMARY KEY,
@@ -340,7 +348,7 @@ router.get("/v1/teacher-lens/frame/:id/image", requireTeacher, async (req, res) 
   }
   try {
     const bytes = await readFile(file);
-    res.set("content-type", "image/jpeg").set("cache-control", "private, max-age=300").send(bytes);
+    res.set("content-type", "image/jpeg").set("cache-control", "private, no-store").send(bytes);
   } catch {
     res.status(404).json({ error: "lens_image_not_found" });
   }
@@ -527,6 +535,11 @@ router.post("/v1/teacher-lens/paper-graded", requireTeacher, async (req, res) =>
     }
     if (it.is_correct) correct += 1;
     else incorrect += 1;
+  }
+  const conflict = checkMarks(items, marksObtained, exam?.total_marks);
+  if (conflict) {
+    res.status(400).json({ error: "check_marks", detail: conflict });
+    return;
   }
   const total = items.length;
   const examMarks = exam ? marksForExam(exam.total_marks, items, correct, marksObtained) : null;
@@ -845,6 +858,13 @@ export async function onLensRequestCompleted(request: VisionAnalysisRequest): Pr
       await say("K9 could not read this frame. Keep marking normally.", 5);
       return;
     }
+    const rows = response["items"];
+    if (!Array.isArray(rows) || !rows.length ||
+        rows.some(item => typeof item?.is_correct !== "boolean") ||
+        checkMarks(rows, response["total_marks_awarded"] as number | null, context["total_marks"] as number | undefined)) {
+      await say("Check this paper in the review queue.", 4);
+      return;
+    }
     try {
       const result = await recordCameraMarkedPaper({
         response,
@@ -1012,8 +1032,23 @@ router.get(
        LIMIT 5`,
       [studentCode],
     );
+    const followUp = await pool.query(
+      `WITH attempts AS (
+        SELECT p.id,p.subject,i.question_topic AS topic,p.graded_at,
+          COUNT(*)::int AS attempted,COUNT(*) FILTER(WHERE i.is_correct)::int AS correct
+        FROM graded_paper_items i JOIN graded_papers p ON p.id=i.paper_id
+        WHERE p.student_code=$1 AND NULLIF(TRIM(i.question_topic),'') IS NOT NULL
+        GROUP BY p.id,p.subject,i.question_topic,p.graded_at
+      ), timeline AS (
+        SELECT *,ROW_NUMBER() OVER (PARTITION BY subject,topic ORDER BY graded_at DESC,id DESC) AS rn
+        FROM attempts
+      )
+      SELECT a.subject,a.topic,a.attempted,a.correct,b.attempted AS previous_attempted,b.correct AS previous_correct
+      FROM timeline a JOIN timeline b ON a.subject IS NOT DISTINCT FROM b.subject AND a.topic=b.topic
+      WHERE a.rn=1 AND b.rn=2 ORDER BY a.graded_at DESC LIMIT 10`,[studentCode]);
     res.json({
       profile,
+      follow_up:followUp.rows,
       recent_papers: recent.rows,
       recurring_weak_topics: wrongTopics.rows,
     });
@@ -1035,7 +1070,7 @@ router.get("/v1/teacher/exams/:examId/knowledge-gaps", requireTeacher, async (re
 
 /**
  * GET /v1/teacher-lens/student/:studentCode/exam-summary
- * Returns the latest constrained six-page revision pack for a subject/exam.
+ * Returns the quick learning pack after marking is complete.
  */
 router.get("/v1/teacher-lens/student/:studentCode/exam-summary", requireTeacher, async (req, res) => {
   const studentCode = text(req.params.studentCode, 100);
@@ -1045,10 +1080,14 @@ router.get("/v1/teacher-lens/student/:studentCode/exam-summary", requireTeacher,
     res.status(400).json({ error: "student_code, exam_id and subject required" });
     return;
   }
-  await ensureExamSummaryTable();
+  await ensureLearningPacks();
   const result = await pool.query(
-    "SELECT id, student_code, subject, source_exam_id, page_count, split_layout, content, generated_at FROM k9_exam_summaries WHERE student_code=$1 AND subject=$2 AND source_exam_id=$3",
-    [studentCode, subject, examId],
+    `SELECT p.id,u.student_code,e.subject,p.exam_id AS source_exam_id,p.sides AS page_count,
+       FALSE AS split_layout,p.content,p.status,p.created_at AS generated_at
+       FROM learning_packs p JOIN users u ON u.id=p.student_id JOIN result_exams e ON e.id=p.exam_id
+       JOIN classes c ON c.id=e.class_id WHERE u.student_code=$1 AND e.subject=$2 AND p.exam_id=$3
+       AND p.kind='quick' AND (c.teacher_id=$4 OR $5::boolean)`,
+    [studentCode, subject, examId,req.auth!.user_id,['admin','super_admin'].includes(req.auth!.role)],
   );
   if (!result.rows[0]) {
     res.status(404).json({ error: "exam_summary_not_ready" });
@@ -1073,6 +1112,7 @@ type LensIngest =
 
 async function ingestLensFrame(args: {
   bytes: Buffer;
+  sceneQuestion?: string;
   mode: string;
   sessionId: number | null;
   examId: number | null;
@@ -1084,7 +1124,7 @@ async function ingestLensFrame(args: {
 }): Promise<LensIngest> {
   await ensureTables();
   await ensureVisionQueueTables();
-  const kind = args.mode === "mark" ? "mark_paper" : "lookup";
+  const kind = args.sceneQuestion ? "scene" : args.mode === "mark" ? "mark_paper" : "lookup";
   // The exam picked on the mark sheet tells the brain the subject and total.
   // It travels with the frame, so a frame replayed from the phone's queue is
   // read against the exam it was captured for, not whichever is selected now.
@@ -1120,10 +1160,10 @@ async function ingestLensFrame(args: {
 
   // Enqueue the appropriate vision question. Priority 3 (higher than
   // the auto-enqueued wrong_location questions from presence).
-  const question =
+  const question = args.sceneQuestion ?? (
     kind === "mark_paper"
       ? `You are K9 Exam Vision. The teacher NEVER reads the question or answer aloud. Use ONLY the camera image. Identify the exam paper and student, read the printed question number/text, read the student's written answer, identify the teacher's visible marks/ticks/corrections and marks awarded/possible. Return JSON with student_code, student_confidence, profile_attachment_confidence (separate threshold; do not permanently attach below 0.90), paper_fingerprint, page_number, paper_complete, and items[]. Each item: question_number, question_text, question_topic, student_answer, expected_answer if visible/known, is_correct only when visually justified, marks_awarded, marks_possible, marking_confidence. NEVER invent a teacher mark. If a mark is not visible, leave marks_awarded null. The teacher's mark is authoritative; K9 analysis must not overwrite it.`
-      : "Face-recognise the closest / largest face in this frame and return the matched student_code + confidence. Return JSON.";
+      : "Face-recognise the closest / largest face in this frame and return the matched student_code + confidence. Return JSON.");
   const enqueue = (key: string | null, db?: Parameters<typeof enqueueVisionAnalysis>[1]) =>
     enqueueVisionAnalysis(
       {
@@ -1169,6 +1209,7 @@ async function ingestLensFrame(args: {
         return { status: "duplicate", requestId: earlier.requestId, image_key: earlier.imageKey };
       }
       key = await saveFrame();
+      if (!key) throw new Error("frame_storage_failed");
       request = await enqueue(key, client);
       await recordLensCapture(client, args.teacherUserId, args.captureId, { requestId: request.id, imageKey: key });
       // After this the capture is done for good; before it, nothing happened.
@@ -1181,6 +1222,7 @@ async function ingestLensFrame(args: {
     }
   } else {
     key = await saveFrame();
+    if (!key) return { status: "error", error: "frame_storage_failed" };
     try {
       request = await enqueue(key);
     } catch (err) {
@@ -1198,7 +1240,7 @@ async function ingestLensFrame(args: {
   //
   // Only the attempt that created the request reaches this line, so a retried
   // lookup is whispered once.
-  if (kind !== "mark_paper") {
+  if (kind === "lookup") {
     await enqueueWhisper({
       sessionId: args.sessionId,
       teacherUserId: args.teacherUserId,
@@ -1224,7 +1266,7 @@ async function ingestLensFrame(args: {
  * because the app-level express.json() would otherwise reject non-JSON.
  */
 router.post(
-  "/v1/teacher-lens/frame",
+  ["/v1/teacher-lens/frame", "/v1/teacher-lens/scene"],
   express.raw({ type: ["image/jpeg", "image/png", "application/octet-stream"], limit: "6mb" }),
   requireTeacher,
   async (req, res) => {
@@ -1235,7 +1277,16 @@ router.post(
     // positiveInt, not Number(): the lens sends an empty header until its
     // session has started, and Number("") is 0 — a session that does not exist.
     const sessionId = positiveInt(req.header("x-lens-session-id"));
-    const mode = text(req.header("x-lens-mode"), 40) ?? "lookup";
+    const mode = req.path.endsWith("/scene") ? "scene" : text(req.header("x-lens-mode"), 40) ?? "lookup";
+    let sceneQuestion: string | undefined;
+    if (mode === "scene") {
+      try { sceneQuestion = decodeURIComponent(req.header("x-lens-question") ?? "").trim(); }
+      catch { sceneQuestion = ""; }
+      if (!sceneQuestion || sceneQuestion.length > 350) {
+        res.status(400).json({ error: "invalid_visual_question" });
+        return;
+      }
+    }
     // The lens retries a stored frame until the server accepts it, so the same
     // photograph can arrive more than once. x-lens-capture-id names it; a
     // repeat is answered with the first attempt's result instead of being read
@@ -1256,6 +1307,7 @@ router.post(
     }
     const out = await ingestLensFrame({
       bytes: req.body,
+      sceneQuestion,
       mode,
       sessionId,
       examId: mode === "mark" ? positiveInt(req.header("x-lens-exam-id")) : null,
@@ -1340,5 +1392,64 @@ router.post(
     });
   },
 );
+
+// Each school runs its own K9 database. Staff see only their own work.
+// School leaders get aggregate counts, without names or individual responses.
+router.get("/v1/teacher-lens/planning", requireTeacher, async (req,res)=>{
+  await ensureTables();
+  const teacher = req.auth?.user_id;
+  const school = req.query["scope"] === "school";
+  if (school && !["admin","super_admin"].includes(req.auth?.role ?? "")) {
+    res.status(403).json({error:"school_admin_only"});
+    return;
+  }
+  const topics = await pool.query(
+    school ? `SELECT cohort,subject,stage,COUNT(*)::int AS entries
+      FROM k9_curriculum GROUP BY cohort,subject,stage ORDER BY cohort,subject,stage`
+    : `SELECT cohort,subject,topic,stage FROM k9_curriculum WHERE teacher=$1 ORDER BY changed DESC`,
+    school ? [] : [teacher]);
+  const gaps = await pool.query(`
+    SELECT COALESCE(p.subject,'General') AS subject, p.class_id, c.name AS class_name, i.question_topic AS topic,
+      COUNT(DISTINCT p.student_code)::int AS seen,
+      COUNT(DISTINCT p.student_code) FILTER(WHERE NOT i.is_correct)::int AS support,
+      COUNT(DISTINCT p.id)::int AS papers
+    FROM graded_papers p JOIN graded_paper_items i ON i.paper_id=p.id
+    LEFT JOIN classes c ON c.id=p.class_id
+    WHERE ($1::boolean OR p.teacher_user_id=$2) AND p.graded_at>=NOW()-INTERVAL '30 days'
+      AND NULLIF(TRIM(i.question_topic),'') IS NOT NULL
+    GROUP BY p.subject,p.class_id,c.name,i.question_topic
+    HAVING NOT $1::boolean OR COUNT(DISTINCT p.student_code)>=5
+    ORDER BY support DESC,seen DESC LIMIT 50`,[school,teacher]);
+  res.json({topics:topics.rows,gaps:gaps.rows,canViewSchool:["admin","super_admin"].includes(req.auth?.role ?? "")});
+});
+
+router.post("/v1/teacher-lens/planning", requireTeacher, async(req,res)=>{
+  const cohort=text(req.body?.cohort,80), subject=text(req.body?.subject,80);
+  const topic=text(req.body?.topic,160), stage=text(req.body?.stage,30);
+  if(!cohort || !subject || !topic || !stage || !["Planned","Taught","Revisit","Mastered"].includes(stage)){
+    res.status(400).json({error:"invalid_topic"}); return;
+  }
+  await ensureTables();
+  await pool.query(`INSERT INTO k9_curriculum(teacher,cohort,subject,topic,stage)
+    VALUES ($1,$2,$3,$4,$5) ON CONFLICT (teacher,cohort,subject,topic)
+    DO UPDATE SET stage=EXCLUDED.stage,changed=NOW()`,[req.auth?.user_id,cohort,subject,topic,stage]);
+  res.json({saved:true});
+});
+
+// Page through the teacher's own records without copying photos into local history.
+router.get("/v1/teacher-lens/history",requireTeacher,async(req,res)=>{
+  await ensureTables();
+  await ensureVisionQueueTables();
+  const before=positiveInt(req.query["before"]);
+  const {rows}=await pool.query(`
+    SELECT r.id, r.created_at, r.status, v.decision, p.assessment_title, p.score_percent
+    FROM vision_analysis_requests r
+    LEFT JOIN teacher_lens_reviews v ON v.request_id=r.id
+    LEFT JOIN graded_papers p ON p.id=v.graded_paper_id
+    WHERE r.reason='lens:mark_paper' AND r.requested_by=$1
+      AND ($2::bigint IS NULL OR r.id<$2)
+    ORDER BY r.id DESC LIMIT 26`,[req.auth?.user_id,before]);
+  res.set("Cache-Control","no-store").json({entries:rows.slice(0,25),more:rows.length>25});
+});
 
 export default router;

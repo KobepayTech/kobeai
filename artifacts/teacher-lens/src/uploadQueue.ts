@@ -297,6 +297,8 @@ async function send(to: Account, frame: QueuedFrame, data: ArrayBuffer): Promise
   }
   if (response.ok) {
     const body = (await response.json().catch(() => null)) as { request?: { id?: number }; image_key?: string } | null;
+    if (!Number.isSafeInteger(body?.request?.id) || Number(body?.request?.id) <= 0)
+      return { kind: "retry", reason: "No receipt from school. Photo retained for retry." };
     return { kind: "done", requestId: body?.request?.id ?? null, imageKey: body?.image_key ?? null };
   }
   if (response.status === 401 || response.status === 403) return { kind: "sign-in" };

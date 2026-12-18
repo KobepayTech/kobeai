@@ -60,10 +60,10 @@ function school() {
           response: {
             student_name: "John Doe",
             student_code: "TEST001",
-            total_marks_awarded: 2,
+            total_marks_awarded: 4,
             items: [
-              { question_number: 1, is_correct: true, marks_awarded: 2, marks_possible: 2, student_answer: "x = 6" },
-              { question_number: 2, is_correct: false, marks_awarded: 0, marks_possible: 2, student_answer: "4/12" },
+              { question_number: 1, is_correct: true, marks_awarded: 4, marks_possible: 5, student_answer: "x = 6" },
+              { question_number: 2, is_correct: false, marks_awarded: 0, marks_possible: 5, student_answer: "4/12" },
             ],
           },
         },
@@ -123,7 +123,7 @@ function school() {
     await page.route("**/api/**", server.route);
     try {
       await page.goto(BASE);
-      await page.getByRole("tab", { name: "Activity", exact: true }).click();
+      await page.getByRole("tab", { name: "Papers", exact: true }).click();
       await run(page, server);
       assert.deepEqual(errors, [], "no uncaught page errors");
       passed.push(name);
@@ -140,7 +140,7 @@ function school() {
     await page.getByRole("button", { name: "Review", exact: true }).click();
     await page.getByRole("heading", { name: "Review paper" }).waitFor();
     // Wait for K9's reading to be on the sheet before judging what it did with it.
-    await page.getByText(/Kobe read 2 answers/).waitFor({ timeout: 15_000 });
+    await page.getByText(/K9 read 2 answers/).waitFor({ timeout: 15_000 });
   };
   const save = (page) => page.getByRole("button", { name: "Confirm student and save result" });
   const studentPicker = (page) => page.locator("select.mark-input").nth(1);
@@ -171,6 +171,10 @@ function school() {
 
     // The teacher corrects question 2, then saves — tapping twice.
     await page.locator(".mark-item").nth(1).getByPlaceholder("Marks given").fill("1");
+    await save(page).click();
+    await page.getByText(/Questions add up to 5 \/ 10/).waitFor();
+    assert.equal(server.saves.length,0,"a conflicting total must not be submitted");
+    await page.getByPlaceholder("Paper total").fill("5");
     await save(page).dblclick();
     await page.getByText(/Saved for Joan Doe: 5\/10 \(50%\)\./).waitFor();
     assert.equal(server.saves.length, 1, "a double tap sends one save");
@@ -183,8 +187,8 @@ function school() {
     assert.equal(sent.items[1].metadata.ai_is_correct, false);
     assert.equal(await page.evaluate(() => localStorage.getItem("k9-lens.exam")), "5", "the exam for new captures is untouched");
 
-    await page.getByRole("tab", { name: "Activity", exact: true }).click();
-    await page.getByText(/No captures sent yet/).waitFor();
+    await page.getByRole("tab", { name: "Papers", exact: true }).click();
+    await page.getByText(/No papers yet/).waitFor();
     assert.equal(await page.getByText(/to review/).count(), 0, "the paper has left the review list");
   });
 

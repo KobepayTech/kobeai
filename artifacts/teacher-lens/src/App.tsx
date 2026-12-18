@@ -1,3 +1,5 @@
+import {CameraTools, Preview} from "./CameraTools";
+import {difference, quality, sample, type Sample} from "./paperVision";
 import { useServerConnection } from "./serverConnection";
 import { Connections } from "./Connections";
 import { TeacherWorkspace, type PaperReview } from "./TeacherWorkspace";
@@ -15,7 +17,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 //                 ("Asha. Last Biology: 92 percent. Weak in Newton's laws.")
 //   Mark paper  — teacher grades a paper. On shutter, a sheet slides up
 //                 with an editable list of items (question → student
-//                 answer → correct/wrong). "Send to KobeAI" submits.
+//                 answer → correct/wrong). "Send to K9" submits.
 //
 // The camera streams via getUserMedia. Actual face-recognition / OCR
 // happens server-side on the K9 GPU box; this client just captures a
@@ -136,22 +138,23 @@ function Setup({ onReady, initialServer }: { onReady: (a: StoredAuth) => void; i
 
   return (
     <div className="setup">
-      <h1>
-        <span style={{ color: "var(--brand-green)" }}>KobeAI</span> Lens
-      </h1>
-      <p style={{ color: "var(--brand-muted)", marginTop: -6, marginBottom: 20 }}>
-        Step 1: connect to your school server. Join the school Wi-Fi and enter the HTTPS address supplied by your administrator. Sign in with your school teacher account, then connect Rokid from Connections.
-      </p>
-      <label htmlFor="school-server">School server URL</label>
-      <input id="school-server" value={apiBase} onChange={(e) => setApiBase(e.target.value)} placeholder="https://school.local" />
-      <label htmlFor="teacher-email">Email</label>
-      <input id="teacher-email" value={email} onChange={(e) => setEmail(e.target.value)} />
-      <label htmlFor="teacher-password">Password</label>
-      <input id="teacher-password" value={password} onChange={(e) => setPassword(e.target.value)} type="password" />
-      <button className="setup-btn" onClick={login} disabled={busy}>
-        {busy ? "Signing in…" : "Sign in"}
-      </button>
-      {err && <p style={{ color: "var(--brand-danger)", marginTop: 14 }}>{err}</p>}
+      <div className="setup-brand"><span className="setup-logo">K9</span><span>K9 <small>FOR TEACHERS</small></span></div>
+      <div className="setup-welcome">
+        <span className="setup-eyebrow">WELCOME BACK</span>
+        <h1>Make every lesson count.</h1>
+        <p>Sign in to your school to capture papers, review results and support your students.</p>
+      </div>
+      <div className="setup-form">
+        <label htmlFor="school-server">School server</label>
+        <input id="school-server" value={apiBase} onChange={(e) => setApiBase(e.target.value)} placeholder="https://your-school.example" autoComplete="url" />
+        <label htmlFor="teacher-email">Email address</label>
+        <input id="teacher-email" value={email} onChange={(e) => setEmail(e.target.value)} type="email" autoComplete="username" placeholder="teacher@school.ac.tz" />
+        <label htmlFor="teacher-password">Password</label>
+        <input id="teacher-password" value={password} onChange={(e) => setPassword(e.target.value)} type="password" autoComplete="current-password" placeholder="Your password" />
+        {err && <p role="alert" className="setup-error">{err}</p>}
+        <button className="setup-btn" onClick={login} disabled={busy}>{busy ? "Signing in…" : "Continue to K9 →"}</button>
+      </div>
+      <p className="setup-footer">Your school information stays on your school server.</p>
     </div>
   );
 }
@@ -161,8 +164,10 @@ function Setup({ onReady, initialServer }: { onReady: (a: StoredAuth) => void; i
 // exposes it under a vendor prefix). Falls back silently on unsupported
 // browsers — the shutter still works. Only trigger on the word "Kobe".
 // ---------------------------------------------------------------------------
-type WakeWordOptions = { enabled: boolean; onFire: () => void };
+type WakeWordOptions = { enabled: boolean; onFire: (phrase:string) => void };
 function useWakeWord({ enabled, onFire }: WakeWordOptions) {
+  const callback=useRef(onFire);
+  callback.current=onFire;
   useEffect(() => {
     if (!enabled) return;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -180,10 +185,15 @@ function useWakeWord({ enabled, onFire }: WakeWordOptions) {
       for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
         const t = (ev.results[i]?.[0]?.transcript ?? "").toLowerCase().trim();
         if (!t) continue;
-        if (/\bkobe\b/.test(t) || /\bcoby\b/.test(t) || /\bkobey\b/.test(t)) {
-          onFire();
+        if (/\bk9\b/.test(t) || /\bkay nine\b/.test(t) || /\bk nine\b/.test(t) || /\bkobe\b/.test(t) || /\bcoby\b/.test(t) || /\bkobey\b/.test(t)) {
+          callback.current(t);
           break;
         }
+      }
+    };
+    rec.onerror = (e: {error:string}) => {
+      if (["not-allowed","service-not-allowed","audio-capture"].includes(e.error)) {
+        stopped=true; callback.current("unavailable");
       }
     };
     rec.onend = () => {
@@ -209,7 +219,7 @@ function useWakeWord({ enabled, onFire }: WakeWordOptions) {
         /* ignore */
       }
     };
-  }, [enabled, onFire]);
+  }, [enabled]);
 }
 
 // ---------------------------------------------------------------------------
@@ -268,6 +278,7 @@ type LensUpload = { request_id: number | null; image_key: string | null; waiting
 type ReadItem = {
   question_number: number;
   question_text: string | null;
+  question_topic?: string | null;
   student_answer: string | null;
   expected_answer: string | null;
   is_correct: boolean | null;
@@ -371,11 +382,11 @@ function LookupPanel({
                 });
                 if (r?.answer) speak(r.answer);
               } catch {
-                speak("Kobe is offline right now.");
+                speak("K9 is offline right now.");
               }
             }}
           >
-            Ask Kobe
+            Ask K9
           </button>
         </div>
       </div>
@@ -391,7 +402,7 @@ type MarkItem = {
   question_topic: string;
   student_answer: string;
   expected_answer: string;
-  is_correct: boolean;
+  is_correct: boolean | null;
   marks_awarded: string;
   marks_possible: string;
 };
@@ -405,7 +416,7 @@ function newItem(n: number): MarkItem {
     question_topic: "",
     student_answer: "",
     expected_answer: "",
-    is_correct: true,
+    is_correct: null,
     marks_awarded: "",
     marks_possible: "",
   };
@@ -570,6 +581,7 @@ function MarkPanel({
     } catch {
       // storage unavailable — the picker still works for this sheet
     }
+    if (!review) window.dispatchEvent(new CustomEvent("k9:exam-selected", { detail: examId }));
     setStudents([]);
     if (examId) loadStudents(examId);
   }, [examId, loadStudents, review]);
@@ -593,17 +605,17 @@ function MarkPanel({
         const found = result.status === "completed" ? (result.response?.items ?? []) : [];
         if (found.length === 0) {
           setReadState("failed");
-          setReadNote(`Kobe couldn't read the paper: ${result.response?.note ?? "no answers found"}`);
+          setReadNote(`K9 couldn't read the paper: ${result.response?.note ?? "no answers found"}`);
           return;
         }
         setItems((prev) =>
           prev.length === 1 && isBlankItem(prev[0]!)
             ? found.map((it, i) => ({
                 question_number: it.question_number ?? i + 1,
-                question_topic: "",
+                question_topic: it.question_topic ?? "",
                 student_answer: it.student_answer ?? "",
                 expected_answer: it.expected_answer ?? "",
-                is_correct: it.is_correct ?? true,
+                is_correct: it.is_correct ?? null,
                 marks_awarded: it.marks_awarded != null ? String(it.marks_awarded) : "",
                 marks_possible: it.marks_possible != null ? String(it.marks_possible) : "",
               }))
@@ -618,14 +630,14 @@ function MarkPanel({
         if (total != null) setMarksObtained((marks) => marks || String(total));
         setReadState("read");
         setReadNote(
-          `Kobe read ${found.length} answer${found.length === 1 ? "" : "s"}` +
+          `K9 read ${found.length} answer${found.length === 1 ? "" : "s"}` +
             " — check them against the paper before saving.",
         );
         return;
       }
       if (!cancelled) {
         setReadState("failed");
-        setReadNote("Kobe is taking too long — enter the marks by hand.");
+        setReadNote("K9 is taking too long — enter the marks by hand.");
       }
     })();
     return () => {
@@ -648,6 +660,22 @@ function MarkPanel({
       (it) => it.expected_answer.trim() !== "" || it.student_answer.trim() !== "" || it.marks_awarded.trim() !== "",
     );
     const marks = marksObtained.trim();
+    for(const row of filled) {
+      if(row.is_correct == null) return setError("Choose Right or Wrong for Q"+row.question_number+".");
+      const earned=Number(row.marks_awarded), possible=Number(row.marks_possible);
+      if ((row.marks_awarded.trim() && (!Number.isInteger(earned)||earned<0)) ||
+          (row.marks_possible.trim() && (!Number.isInteger(possible)||possible<=0||earned>possible))) {
+        return setError("Check marks and maximum for Q"+row.question_number+".");
+      }
+    }
+    if (exam && marks && (!Number.isFinite(Number(marks)) || Number(marks)<0 || Number(marks)>exam.total_marks))
+      return setError("Check the paper total.");
+    if(exam && filled.length && filled.every(row=>row.marks_awarded.trim() && row.marks_possible.trim())) {
+      const sum=filled.reduce((n,row)=>n+Number(row.marks_awarded),0);
+      const max=filled.reduce((n,row)=>n+Number(row.marks_possible),0);
+      if(max!==exam.total_marks || (marks && sum!==Number(marks)))
+        return setError("Questions add up to "+sum+" / "+max+". Reconcile the exam total before saving.");
+    }
     if (filled.length === 0 && !(exam && marks !== "")) {
       speak(exam ? "Enter the marks or add a question first." : "Add at least one question first.");
       return;
@@ -787,7 +815,7 @@ function MarkPanel({
         {error && <div className="mark-error">{error}</div>}
         {readState !== "none" && (
           <div className={readState === "failed" ? "mark-error" : "mark-result"}>
-            {readState === "reading" ? "📄 Kobe is reading the paper… you can start filling in meanwhile." : readNote}
+            {readState === "reading" ? "📄 K9 is reading the paper… you can start filling in meanwhile." : readNote}
           </div>
         )}
 
@@ -831,7 +859,7 @@ function MarkPanel({
               />
               <span className="mark-outof">out of {exam.total_marks}</span>
             </div>
-            <p className="mark-hint">Enter the paper total, or mark questions below and KobeAI works the total out.</p>
+            <p className="mark-hint">Enter the paper total, or mark questions below and K9 calculates the total.</p>
           </>
         ) : (
           <div className="mark-row">
@@ -843,7 +871,7 @@ function MarkPanel({
         {items.map((it, i) => (
           <div key={i} className="mark-item">
             <div className="mark-item-header">
-              <span className="q">Q{it.question_number}</span>
+              <span className="q">Q{it.question_number}{it.is_correct==null?" · Check":""}</span>
               <div className="mark-toggle">
                 <button
                   className={it.is_correct ? "on-right" : ""}
@@ -852,7 +880,7 @@ function MarkPanel({
                   ✓ Right
                 </button>
                 <button
-                  className={!it.is_correct ? "on-wrong" : ""}
+                  className={it.is_correct === false ? "on-wrong" : ""}
                   onClick={() => patch(i, "is_correct", false)}
                 >
                   ✗ Wrong
@@ -909,7 +937,7 @@ function MarkPanel({
         )}
         <div className="mark-actions">
           <button className="mark-primary" onClick={submit} disabled={busy || !studentCode.trim() || (!!review && !checked)}>
-            {busy ? "Sending…" : review ? "Confirm student and save result" : exam ? "Record result" : "Send to KobeAI"}
+            {busy ? "Sending…" : review ? "Confirm student and save result" : exam ? "Record result" : "Send to K9"}
           </button>
           {review && onReviewed && (
             <button
@@ -953,7 +981,7 @@ function UploadSummary({ queue, onOpen }: { queue: ReturnType<typeof useUploadQu
   return (
     <button className="lens-upload-summary" role="status" onClick={onOpen}>
       {parts.join(" · ")}
-      {queue.status.needsSignIn ? " · sign in again to send them" : ""} · Review in Activity
+      {queue.status.needsSignIn ? " · sign in again to send them" : ""} · Open saved photos
     </button>
   );
 }
@@ -969,6 +997,7 @@ export function App() {
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [initialServer, setInitialServer] = useState("");
   const [workspaceOpen, setWorkspaceOpen] = useState(true);
+  const [workspaceInitialTab, setWorkspaceInitialTab] = useState<"Home" | "Papers">("Home");
   const queue = useUploadQueue(auth);
   // Why the last capture produced no photo. Stays up until a capture succeeds.
   const [captureProblem, setCaptureProblem] = useState<string | null>(null);
@@ -977,6 +1006,37 @@ export function App() {
   const [glassesSource, setGlassesSource] = useState<string | null>(null);
   const shutterBusy = useRef(false);
   const [mode, setMode] = useState<Mode>("lookup");
+  const [activeExamId, setActiveExamId] = useState<number | null>(storedExamId);
+  const [activeExams, setActiveExams] = useState<LensExam[]>([]);
+  const [examLoadError, setExamLoadError] = useState("");
+  useEffect(() => {
+    if (!auth) return;
+    let cancelled = false;
+    apiGet<{ exams: LensExam[] }>(auth, "/v1/results/exams?status=open")
+      .then((data) => {
+        if (cancelled) return;
+        setActiveExams(data?.exams ?? []);
+        setExamLoadError("");
+      })
+      .catch(() => { if (!cancelled) setExamLoadError("Could not load open exams. Practice capture remains available."); });
+    return () => { cancelled = true; };
+  }, [auth]);
+  useEffect(() => {
+    const syncExam = (event: Event) => {
+      const id = (event as CustomEvent<number | null>).detail;
+      setActiveExamId(typeof id === "number" && Number.isInteger(id) && id > 0 ? id : null);
+    };
+    window.addEventListener("k9:exam-selected", syncExam);
+    return () => window.removeEventListener("k9:exam-selected", syncExam);
+  }, []);
+  const chooseExam = (value: string) => {
+    const id = value ? Number(value) : null;
+    setActiveExamId(id);
+    try {
+      if (id) localStorage.setItem(EXAM_STORAGE_KEY, String(id));
+      else localStorage.removeItem(EXAM_STORAGE_KEY);
+    } catch { /* storage unavailable */ }
+  };
   const [sessionId, setSessionId] = useState<number | null>(null);
   const [lookupBrief, setLookupBrief] = useState<StudentBrief | null>(null);
   const [markOpen, setMarkOpen] = useState<null | { requestId: number | null; imageKey: string | null; review?: PaperReview }>(null);
@@ -993,12 +1053,12 @@ export function App() {
     recognising: boolean;
     hint: string | null;
   }>(null);
-  const [rememberFace, setRememberFace] = useState(true);
+  const [rememberFace, setRememberFace] = useState(false);
   // The frame request the open picker is waiting on; cleared when it closes.
   const pickerRequest = useRef<number | null>(null);
   // Guards the continuous marking tick: one upload in flight at a time.
   const markUploadInFlight = useRef(false);
-  // Marking photographs the paper every 2.5 seconds on its own. That suits a
+  // Check for a changed, stable page before queueing an automatic photo. That suits a
   // school server that reads a page in seconds; one that needs minutes per
   // page is buried by it. Off, marking takes a photograph only on the shutter.
   const [autoCapture, setAutoCapture] = useState<boolean>(() => {
@@ -1009,10 +1069,26 @@ export function App() {
     return !on;
   });
   useEffect(() => {
-    if (!studentPicker) pickerRequest.current = null;
+    if (!studentPicker) { pickerRequest.current = null; setRememberFace(false); }
   }, [studentPicker]);
   const { videoRef, ready: camReady, err: camErr, captureFrame, captureBlob } = useCamera(!!auth && !glassesSource && !workspaceOpen && !connectionsOpen);
 
+  const [preview,setPreview]=useState<Blob|null>(null);
+  const [toolsOpen,setToolsOpen]=useState(false);
+  const [guide,setGuide]=useState("");
+  const profile="k9-focus:"+ (auth?ownerKey(auth):"")+":"+(glassesSource||"phone");
+  const last=useRef<Sample|null>(null), candidate=useRef<Sample|null>(null);
+  const interval=useRef(1000);
+  const taking=useRef(false);
+  const take=useCallback(async()=>{
+    if(taking.current) throw new Error("Camera busy. Try again in a moment.");
+    taking.current=true;
+    try { return await (glassesSource?captureGlasses(glassesSource):captureBlob(mode==="mark"?1600:1280)); }
+    finally { taking.current=false; }
+  },[glassesSource,captureBlob,mode]);
+  useEffect(()=>{
+    setPreview(null); setGuide(""); last.current=null; candidate.current=null; interval.current=1000;
+  },[profile,mode,activeExamId,workspaceOpen,connectionsOpen,toolsOpen]);
   // Start a session as soon as we have auth — and keep trying. The lens is
   // often opened before the school Wi-Fi is: with one attempt, a teacher who
   // opened it offline stayed without a session after the network came back,
@@ -1135,42 +1211,72 @@ export function App() {
   //
   // The camera is whichever one the teacher selected. Glasses that fail to
   // return a photo throw — they are never replaced by the phone camera.
-  const uploadFrame = useCallback(async (waitMs = 0): Promise<LensUpload | null> => {
+  const uploadFrame = useCallback(async (waitMs = 0, shouldStore: () => boolean = () => true): Promise<LensUpload | null> => {
     if (!auth) return null;
     const owner = ownerKey(auth);
     await assertRoom(owner);
-    const blob = glassesSource ? await captureGlasses(glassesSource) : await captureBlob(mode === "mark" ? 1600 : 1280);
+    const blob = await take();
     if (authRef.current !== auth) throw new Error("Session ended — sign in again");
-    if (!blob) return null;
-    const frame = await enqueueFrame(owner, { blob, mode, examId: mode === "mark" ? storedExamId() : null });
-    setCaptureProblem(null);
+    if (!blob || !shouldStore()) return null;
+    let current:Sample|null=null;
+    if (mode==="mark") {
+      const bitmap=await createImageBitmap(blob);
+      try { current=sample(bitmap); } finally { bitmap.close(); }
+      if(!shouldStore() || authRef.current!==auth) return null;
+      if(glassesSource) setPreview(blob);
+      let reference=0;
+      try { reference=Number(localStorage.getItem(profile))||0; } catch { /* use default */ }
+      const warning=quality(current,reference);
+      if(!waitMs) {
+        interval.current=glassesSource?1700:650;
+        if(warning) { candidate.current=null; setGuide(warning); return null; }
+        if(last.current && difference(last.current,current)<0.012) {
+          interval.current=glassesSource?3200:1500;
+          setGuide("No change detected · use shutter to save another copy"); return null;
+        }
+        const prior=candidate.current;
+        candidate.current=current;
+        if(!prior || difference(prior,current)>0.06) { setGuide("Hold the page still"); return null; }
+      }
+      setGuide(warning);
+    } else if(glassesSource) setPreview(blob);
+    const frame = await enqueueFrame(owner, { blob, mode, examId: mode === "mark" ? activeExamId : null });
+    if(authRef.current===auth && shouldStore()) {
+      last.current=current; setCaptureProblem(null);
+      if(!waitMs) setGuide("Saved to the upload queue");
+    }
     const sent = waitMs > 0 ? await settled(frame.id, owner, waitMs) : null;
     return { request_id: sent?.requestId ?? null, image_key: sent?.imageKey ?? null, waiting: sent?.state !== "done" };
-  }, [auth, captureBlob, glassesSource, mode]);
+  }, [auth, activeExamId, take, glassesSource, mode,profile]);
 
   // Camera-first exam marking: no shutter and no teacher narration are required.
   // K9 samples the teacher's view while they mark normally.
   useEffect(() => {
     // No session is needed to photograph: frames are stored on the phone and
     // wait there, so marking can start before the school server is reachable.
-    if (mode !== "mark" || !autoCapture || !auth) return;
+    if (toolsOpen || mode !== "mark" || !autoCapture || !auth || workspaceOpen || connectionsOpen || markOpen) return;
+    let active = true;
     const tick = async () => {
-      if (markUploadInFlight.current) return;
+      if (!active || document.hidden || shutterBusy.current || markUploadInFlight.current) return;
       markUploadInFlight.current = true;
       try {
-        await uploadFrame();
+        await uploadFrame(0, () => active);
       } catch (error) {
         // A missed frame during marking is a gap in the exam record, so it is
         // shown until the next frame succeeds rather than flashed as a toast.
-        if (authRef.current === auth) setCaptureProblem(errorDetail(error));
+        if (active && authRef.current === auth) setCaptureProblem(errorDetail(error));
       } finally {
         markUploadInFlight.current = false;
       }
     };
-    tick();
-    const timer = window.setInterval(tick, 2500);
-    return () => window.clearInterval(timer);
-  }, [auth, autoCapture, mode, uploadFrame]);
+    let timer=0;
+    const schedule=async()=>{
+      await tick();
+      if(active) timer=window.setTimeout(schedule,interval.current);
+    };
+    void schedule();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [auth, autoCapture, mode, uploadFrame, workspaceOpen, connectionsOpen, markOpen,toolsOpen]);
 
   const runLookup = useCallback(
     async (studentCode: string, quiet = false) => {
@@ -1232,13 +1338,13 @@ export function App() {
   );
 
   const onShutter = useCallback(async () => {
-    if (!auth || shutterBusy.current) return;
+    if (!auth || shutterBusy.current || toolsOpen) return;
     shutterBusy.current = true;
     try {
       // Priming the SpeechSynthesis on the first user gesture is critical
       // on iOS/Android — later background whispers only fire if we've spoken
       // at least once from a direct tap.
-      speak(mode === "lookup" ? "Looking up." : "Reading the paper.");
+      if(mode==="lookup") speak("Looking up.");
       if (!glassesSource) captureFrame();
 
       if (mode === "lookup") {
@@ -1259,21 +1365,22 @@ export function App() {
         if (authRef.current !== auth) return;
         setToast(!uploaded ? "No photo was taken — the camera is not ready."
           : uploaded.waiting ? "Photo saved on this phone. It uploads when the school server is reachable."
-          : "K9 is reading the marked paper.");
+          : "Photo accepted by the school server.");
       }
     } catch (error) { setCaptureProblem(errorDetail(error)); }
     finally { shutterBusy.current = false; }
-  }, [auth, mode, glassesSource, captureFrame, uploadFrame, fetchRecentStudents, watchLookup]);
+  }, [auth, mode, glassesSource, captureFrame, uploadFrame, fetchRecentStudents, watchLookup,toolsOpen]);
 
-  // Wake-word toggle — when on, saying "Kobe" fires the shutter.
   useWakeWord({
-    enabled: wakeWordOn && !workspaceOpen && !connectionsOpen && !!auth,
-    onFire: () => {
-      if (mode === "lookup" && !studentPicker && !lookupBrief) onShutter();
-      // Deliberately no auto-shutter in mark mode: the teacher usually
-      // needs to line up the paper first, and a stray "Kobe" mention
-      // shouldn't open the mark sheet mid-conversation.
-    },
+    enabled:wakeWordOn && !workspaceOpen && !connectionsOpen && !toolsOpen && !!auth && !markOpen && !studentPicker && !lookupBrief,
+    onFire:phrase=>{
+      if(document.hidden) return;
+      if(phrase==="unavailable"){setWakeWordOn(false); setToast("Microphone unavailable."); return;}
+      if(phrase.includes("start marking")) { setMode("mark"); if(!autoCapture) toggleAutoCapture(); }
+      else if(phrase.includes("pause") || phrase.includes("stop marking")) { if(autoCapture) toggleAutoCapture(); }
+      else if(phrase.includes("papers")) { setWorkspaceInitialTab("Papers"); setWorkspaceOpen(true); }
+      else if(phrase.includes("capture") || phrase.includes("take a photo")) void onShutter();
+    }
   });
 
   const selectGlassesSource = useCallback((source: string | null, connected = false) => {
@@ -1308,29 +1415,30 @@ export function App() {
       <header className="lens-header">
         <div>
           <div className="lens-brand">
-            <span className="k">Kobe</span>AI Lens
+            <span className="k">K9</span><span className="lens-brand-sub"> CAMERA</span>
           </div>
           <div className="lens-mode">
             <span className={"lens-status-dot " + ((camReady || glassesConnected) ? "ok" : "bad")} />
-            {mode === "lookup" ? "Lookup" : "Mark paper"} · {uptimeLabel}
+            {mode === "lookup" ? "Student lookup" : "Paper marking"} · {uptimeLabel}
           </div>
         </div>
         <button
           className="lens-secondary"
-          style={{ padding: "8px 12px", fontSize: 12 }}
+          style={{ padding: "10px 14px" }}
           onClick={signOut}
         >
           Sign out
         </button>
       </header>
 
-      <button className="lens-secondary" onClick={() => setWorkspaceOpen(true)}>Teacher workspace</button>
+      <button className="lens-back" onClick={() => { setWorkspaceInitialTab("Home"); setWorkspaceOpen(true); }}>← Back to K9 home</button>
       <Connections auth={auth} open={connectionsOpen} onClose={() => setConnectionsOpen(false)} onChangeServer={() => { setInitialServer(auth.api_base); signOut(); }}>
         <GlassesControl onSource={selectGlassesSource} />
       </Connections>
       <div className="lens-viewport">
         <video ref={videoRef} playsInline muted />
-        {glassesSource && <div className="frame-cover">{glassesConnected
+        {glassesSource && glassesConnected && preview && <Preview blob={preview}/>}
+        {glassesSource && (!preview || !glassesConnected) && <div className="frame-cover">{glassesConnected
           ? `Camera: ${glassesSource}. Tap the shutter to capture.`
           : `${glassesSource} are selected but not connected. Open Connections to connect them, or choose Phone camera there. The phone camera is not used in their place.`}</div>}
         {!glassesSource && !camReady && !camErr && (
@@ -1338,22 +1446,26 @@ export function App() {
         )}
         {!glassesSource && camErr && (
           <div className="frame-cover">
-            Camera unavailable: {camErr}. Lens still works — the shutter runs the
-            same server call, just without a captured frame.
+            Camera unavailable: {camErr}. Open Settings to choose another camera.
           </div>
         )}
-        <div className="lens-overlay">
-          <div className="headline">{mode === "lookup" ? "Point at a student" : "Point at a marked paper"}</div>
-          <div className="sub">
-            {mode === "mark" && !autoCapture
-              ? "Automatic capture is off. Tap the shutter to photograph a paper."
-              : "K9 continuously reads the marked paper through the camera. The teacher does not read questions or answers aloud."}
-          </div>
-        </div>
       </div>
-
+      <div className="k9-guide" role="status">{glassesSource && preview && glassesConnected ? "Last still · " : ""}{mode==="mark" && !autoCapture
+        ? "Automatic capture is off. Tap the shutter to take a photo."
+        : guide || (mode==="mark"?"Keep the entire page visible":"Position the student in view")}</div>
+      {mode==="mark" && !workspaceOpen && !connectionsOpen && !markOpen && <CameraTools
+        key={profile+activeExamId} auth={auth} take={take} profile={profile} pause={setToolsOpen}
+        save={async blob=>{
+          const owner=ownerKey(auth);
+          await assertRoom(owner);
+          if(authRef.current!==auth) throw new Error("Session ended");
+          await enqueueFrame(owner,{blob,mode:"mark",examId:activeExamId});
+          if(autoCapture) toggleAutoCapture();
+          setToast("Page saved to the queue. Auto-capture paused.");
+        }}/>}
+      {wakeWordOn && <p className="k9-guide">Say “K9” then “start marking”, “capture”, “pause” or “papers”.</p>}
       {captureProblem && <div role="alert" className="mark-error lens-capture-problem">{captureProblem}</div>}
-      <UploadSummary queue={queue} onOpen={() => setWorkspaceOpen(true)} />
+      <UploadSummary queue={queue} onOpen={() => { setWorkspaceInitialTab("Papers"); setWorkspaceOpen(true); }} />
 
       <div className="lens-tabs">
         <button className={mode === "lookup" ? "active" : ""} onClick={() => setMode("lookup")}>
@@ -1363,20 +1475,37 @@ export function App() {
           Mark paper
         </button>
       </div>
-      <button className="lens-secondary lens-auto-capture" aria-pressed={autoCapture} onClick={toggleAutoCapture}>
-        Automatic capture while marking: {autoCapture ? "on" : "off"}
-      </button>
+      {mode === "mark" && (
+        <div className="lens-exam-picker">
+          <label htmlFor="lens-active-exam">Marking for</label>
+          <select id="lens-active-exam" value={activeExamId ?? ""} onChange={(event) => chooseExam(event.target.value)}>
+            <option value="">Practice — don't record an exam result</option>
+            {activeExams.map((exam) => <option key={exam.id} value={exam.id}>
+              {exam.class_name ? `${exam.class_name} · ` : ""}{exam.subject} · {exam.title} / {exam.total_marks}
+            </option>)}
+          </select>
+          {examLoadError && <p role="status">{examLoadError}</p>}
+          {activeExamId && !activeExams.some((exam) => exam.id === activeExamId) && !examLoadError &&
+            <p role="status">Saved exam not in the current open list. Select an open exam before recording results.</p>}
+        </div>
+      )}
+      {mode === "mark" && <button className="lens-secondary lens-auto-capture" aria-pressed={autoCapture} onClick={toggleAutoCapture}>
+        Auto-capture: {autoCapture ? "On ✓" : "Off"}
+      </button>}
 
       <div className="lens-actions">
         <button
           className={"lens-secondary" + (wakeWordOn ? " lens-wake-on" : "")}
           onClick={() => {
+            if (!("SpeechRecognition" in window || "webkitSpeechRecognition" in window)) {
+              setToast("Speech recognition unavailable on this device."); return;
+            }
             setWakeWordOn((v) => !v);
-            speak(!wakeWordOn ? "Listening for Kobe." : "Wake-word off.");
+            speak(!wakeWordOn ? "Listening for K9." : "Wake-word off.");
           }}
           aria-label="Wake word"
         >
-          {wakeWordOn ? "🎙️ Kobe on" : "🎙️ Kobe off"}
+          {wakeWordOn ? "🎙️ K9 on" : "🎙️ K9 off"}
         </button>
         <button className="lens-shutter" onClick={onShutter} aria-label="Capture / check frame" />
         <button
@@ -1392,19 +1521,19 @@ export function App() {
         </button>
       </div>
 
-      {workspaceOpen && <TeacherWorkspace serverStatus={serverStatus} auth={auth} connected={glassesConnected} source={glassesSource} queue={queue} reviews={reviews}
+      {workspaceOpen && <TeacherWorkspace initialTab={workspaceInitialTab} serverStatus={serverStatus} auth={auth} connected={glassesConnected} source={glassesSource} queue={queue} reviews={reviews}
         onReview={(review) => { setWorkspaceOpen(false); setMarkOpen({ requestId: review.request_id, imageKey: null, review }); }}
         onRetry={(id) => void retryFrames(ownerKey(auth), id)} onRetryNow={retryNow} onDiscard={(id) => void discardFrame(id)}
-        onConnections={() => setConnectionsOpen(true)} onClose={() => setWorkspaceOpen(false)} onCapture={next => { setMode(next); setWorkspaceOpen(false); }} onSpeak={speak} />}
+        onConnections={() => setConnectionsOpen(true)} onSignOut={signOut} onClose={() => setWorkspaceOpen(false)} onCapture={next => { setMode(next); setWorkspaceOpen(false); }} onSpeak={speak} />}
       {toast && <div className="lens-toast">{toast}</div>}
 
       {studentPicker && (
         <div className="lens-sheet" onClick={() => setStudentPicker(null)}>
           <div className="lens-sheet-body" onClick={(e) => e.stopPropagation()}>
-            <h2>Who are you looking at?</h2>
+            <h2>Confirm student</h2>
             <p>
               {studentPicker.recognising
-                ? "Kobe is recognising the face… or pick the student now."
+                ? "K9 is checking the photo. You can also choose the student."
                 : studentPicker.imageKey
                   ? (studentPicker.hint ?? "Pick the student.")
                   : studentPicker.waiting
@@ -1414,7 +1543,7 @@ export function App() {
             {studentPicker.imageKey && (
               <label className="mark-check">
                 <input type="checkbox" checked={rememberFace} onChange={(e) => setRememberFace(e.target.checked)} />
-                Remember this face so Kobe recognises them next time
+                Remember this face for future student recognition
               </label>
             )}
             <ul style={{ listStyle: "none", padding: 0, margin: 0, maxHeight: "50vh", overflowY: "auto" }}>
