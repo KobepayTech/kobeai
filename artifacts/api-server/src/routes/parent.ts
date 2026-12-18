@@ -658,4 +658,17 @@ router.get("/v1/parent/child/:childId/development", async (req, res) => {
   });
 });
 
+// Only published learning topics for children linked to this parent.
+router.get("/v1/parent/learning-update", async(req,res)=>{
+  const parent=parentIdOr401(req,res);
+  if(parent==null) return;
+  const children=await listOwnedChildren(parent);
+  const child=children.find(c=>c.student_code===req.query["code"]);
+  if(!child) { res.status(404).json({error:"Child not found"}); return; }
+  const notes=await pool.query(`SELECT topic, subject, created_at FROM student_curated_notes
+    WHERE student_code=$1 AND status='published' AND NULLIF(TRIM(topic),'') IS NOT NULL
+    ORDER BY created_at DESC LIMIT 3`,[child.student_code]);
+  res.set("Cache-Control","no-store").json({topics:notes.rows});
+});
+
 export default router;

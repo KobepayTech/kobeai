@@ -329,3 +329,54 @@ select.mark-input option { background: #fff; color: #213b34; }
 .lens-exam-picker label { color: #335f51; font-size: 14px; font-weight: 800; }
 .lens-exam-picker select { min-height: 49px; border: 1px solid #cadfd5; color: #193f35; background: #fff; border-radius: 13px; padding: 12px; font-size: 16px; width: 100%; }
 .lens-exam-picker p { color: #9a581a; font-size: 14px; line-height: 1.4; margin: 4px 0; }
+
+/* Keep the page edges and caption separate, including at larger text sizes. */
+.lens, .setup, .teacher-workspace, .lens-sheet, .k9-card { overflow-wrap:anywhere; }
+.lens *, .setup *, .teacher-workspace *, .lens-sheet * { min-width:0; box-sizing:border-box; }
+.lens :is(button, input, textarea, select), .teacher-workspace button { max-width:100%; white-space:normal; }
+.lens :is(.lens-header,.mark-item-header,.mark-actions,.teacher-heading,.teacher-period,.teacher-eyebrow) { flex-wrap:wrap; }
+.lens .lens-viewport video, .k9-frame { width:100%; height:100%; object-fit:contain; display:block; }
+.lens-viewport .k9-frame { position:absolute; inset:0; }
+.lens .lens-viewport { min-height:clamp(215px,38dvh,540px); }
+.lens .lens-viewport .frame-cover { overflow:auto; padding:16px; }
+.k9-guide { color:#36594e; text-align:center; font-size:14px; margin:8px 16px; }
+.k9-tools { margin:0 16px; }
+.k9-row { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+.k9-card { color:#163d34; background:white; padding:18px; border-radius:20px; border:1px solid #dce9e4; margin:12px 0; }
+.k9-card :is(input,textarea,select) { width:100%; background:#f5faf8; color:#163d34; border:1px solid #bcd5cc; padding:12px; border-radius:12px; margin:6px 0; font:inherit; }
+.k9-card summary { cursor:pointer; padding:12px 0; font-weight:650; }
+.k9-card details { border-top:1px solid #dce9e4; }
+.k9-tools button, .teacher-workspace.teacher-workspace .k9-card button { background:#e6f4ee; border:1px solid #cee6db; padding:10px 12px; color:#16553e; border-radius:12px; min-height:44px; font-weight:650; cursor:pointer; }
+.k9-tools button:disabled,.k9-card button:disabled {opacity:.55;}
+.k9-modal,.k9-display {position:fixed; inset:0; z-index:120; overflow:auto; background:#102d25e0; padding: max(16px,env(safe-area-inset-top)) 14px max(16px,env(safe-area-inset-bottom));}
+.k9-modal .k9-card { max-width:640px; margin:0 auto; }
+.k9-card .k9-frame { width:100%; height:auto; max-height:55dvh; }
+.k9-display {background:#102d25; color:white;}
+.teacher-workspace .k9-display p {color:white; font:500 clamp(25px,3.5vw,68px)/1.45 system-ui; white-space:pre-wrap; margin:5vw;}
+.teacher-workspace.teacher-workspace .teacher-hero {text-align:center; padding:20px; margin:14px 0;}
+.teacher-workspace.teacher-workspace .teacher-hero :is(h2,p,button) {margin:8px auto; max-width:100%; display:block;}
+.teacher-workspace.teacher-workspace .teacher-hero h2 {font-size:clamp(24px,5vw,36px);}
+.k9-orb {width:66px;height:66px;background:#091c21;box-shadow:inset 1px 1px 6px #88e1ff,0 2px 12px #806ce6;border-radius:50%;display:flex;align-items:center;justify-content:center;gap:10px;margin:0 auto;}
+.k9-orb i {width:8px;height:18px;border-radius:9px;background:#d0fff4;}
+@media(prefers-reduced-motion:no-preference) { .k9-orb i {animation:k9-blink 5s infinite;} }
+@keyframes k9-blink {0%,92%,98%,100% {transform:scaleY(1)} 95% {transform:scaleY(.1)}}
+.teacher-workspace.teacher-workspace .teacher-device-copy small {white-space:normal;overflow:visible;}
+.teacher-workspace.teacher-workspace .teacher-heading p,.teacher-edition,.teacher-wordmark {display:none;}
+.teacher-workspace.teacher-workspace .teacher-eyebrow {margin-bottom:10px;}
+.teacher-workspace.teacher-workspace .teacher-nav button {white-space:normal;overflow-wrap:anywhere;}
+@media(max-width:540px){
+  .teacher-workspace.teacher-workspace .teacher-heading h1 {font-size:23px;}
+  .teacher-workspace.teacher-workspace .teacher-heading {flex-wrap:nowrap;}
+  .teacher-heading .teacher-lens-button {flex-shrink:0;}
+  .lens .lens-actions {grid-template-columns:minmax(0,1fr) 70px minmax(0,1fr);gap:6px;padding:12px;}
+  .lens .lens-secondary {padding:9px 6px;}
+  .lens .mark-row,.lens .mark-actions,.teacher-workspace .teacher-search {grid-template-columns:minmax(0,1fr);}
+  .lens .mark-item-header {height:auto;}
+  .teacher-workspace .teacher-actions {grid-template-columns:minmax(0,1fr);}
+  .teacher-workspace .teacher-actions button:last-child:nth-child(odd) {grid-column:auto;}
+}
+@media print {
+  body * {visibility:hidden;}
+  .teacher-workspace .teacher-prewrap {visibility:visible;position:absolute;inset:0;color:black;}
+  html,body,#root,.lens,.teacher-workspace.teacher-workspace {height:auto;overflow:visible;position:static;}
+}

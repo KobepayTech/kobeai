@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
 import { Router } from "express";
 import { pool } from "@workspace/db";
@@ -154,3 +154,30 @@ router.get("/v1/classroom/live/mismatches", requireKioskOrStaff, async (req, res
 });
 
 export default router;
+
+// The teacher chooses exactly which text goes on the TV. Never expose a
+// teacher session or student record to a screen with just a pairing code.
+async function prepareSlides() {
+  await pool.query(`CREATE TABLE IF NOT EXISTS k9_slides(
+    code TEXT PRIMARY KEY, owner INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    content TEXT NOT NULL, expires TIMESTAMPTZ NOT NULL)`);
+  await pool.query("DELETE FROM k9_slides WHERE expires <= NOW()");
+}
+router.post("/v1/classroom/slide", requireKioskOrStaff, askLimiter, async(req,res)=>{
+  if(!req.auth?.user_id) {res.sendStatus(403);return;}
+  const content=text(req.body?.content,5000);
+  if(!content) {res.sendStatus(400);return;}
+  await prepareSlides();
+  const code=randomBytes(5).toString("hex").toUpperCase();
+  await pool.query("INSERT INTO k9_slides VALUES ($1,$2,$3,NOW()+INTERVAL '5 minutes')",
+    [code,req.auth.user_id,content]);
+  res.set("Cache-Control","no-store").json({code});
+});
+router.post("/v1/classroom/slide/open", requireKioskOrStaff, askLimiter, async(req,res)=>{
+  const code=text(req.body?.code,10)?.toUpperCase();
+  if(!code || !/^[A-F0-9]{10}$/.test(code)) {res.sendStatus(400);return;}
+  await prepareSlides();
+  const result=await pool.query("DELETE FROM k9_slides WHERE code=$1 AND expires>NOW() RETURNING content",[code]);
+  if(!result.rows[0]) {res.sendStatus(404);return;}
+  res.set("Cache-Control","no-store").json({content:result.rows[0].content});
+});

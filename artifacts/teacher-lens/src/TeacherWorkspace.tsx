@@ -1,3 +1,4 @@
+import {History,Planning,Screen} from "./Classroom";
 import { useEffect, useRef, useState } from "react";
 import "./workspace.css";
 import type { QueuedFrame, QueueStatus } from "./uploadQueue";
@@ -29,6 +30,7 @@ type Period = {
 type Context = { current_period: Period | null; upcoming_periods: Period[] };
 type Student = { student_id: string; name: string; grade?: string };
 type Summary = {
+  follow_up?:{subject:string|null;topic:string;attempted:number;correct:number;previous_attempted:number;previous_correct:number}[];
   profile: {
     student_name?: string;
     topics_strong?: string[];
@@ -199,6 +201,9 @@ export function TeacherWorkspace({
   const [category, setCategory] = useState("attentive");
   const [question, setQuestion] = useState("");
   const [subject, setSubject] = useState("");
+  function draft(prompt:string,course:string) {
+    setAnswer(null); setSubject(course); setQuestion(prompt.slice(0,800)); setTab("Ask K9");
+  }
   const [answer, setAnswer] = useState<Answer | null>(null);
   const [statuses, setStatuses] = useState<Record<number, string>>({});
   // Request state is per task, not one global flag.
@@ -475,31 +480,16 @@ export function TeacherWorkspace({
           <>
             <Status k="today" />
             <article className="teacher-hero">
-              <div className="teacher-hero-kicker">
-                <ToolIcon name="Ask K9" /> YOUR MARKING ASSISTANT
-              </div>
-              <h2>
-                Every paper.
-                <br />
-                Every learner.
-              </h2>
-              <p>
-                Capture exam papers, review K9’s readings,
-                <br />
-                and keep progress in one place.
-              </p>
-              <button onClick={() => onCapture("mark")}>
-                Start marking <span aria-hidden="true">↗</span>
-              </button>
-              <div className="teacher-orbit" aria-hidden="true">
-                <i />
-                <i />
-                <i />
-              </div>
+              <div aria-hidden="true" className="k9-orb"><i/><i/></div>
+              <h2>{context?.current_period?.subject||context?.upcoming_periods[0]?.subject||"Ready to mark?"}</h2>
+              <p>{context?.current_period ? "Now · "+(context.current_period.class_name||"School timetable") :
+                context?.upcoming_periods[0] ? "Next · "+(context.upcoming_periods[0].class_name||"School timetable") : "Use your glasses or phone camera."}</p>
+              <button onClick={() => onCapture("mark")}>Start marking</button>
+              {reviews.length>0&&<button onClick={()=>setTab("Papers")}>Review papers ({reviews.length})</button>}
             </article>
             <div className="teacher-section-title">
-              <h2>Quick actions</h2>
-              <span className="teacher-muted">Made for your day</span>
+              <h2>Teaching tools</h2>
+
             </div>
             <div className="teacher-actions">
               <button onClick={() => onCapture("lookup")}>
@@ -509,12 +499,9 @@ export function TeacherWorkspace({
                 <strong>Student insights</strong>
                 <small>See strengths & support needs</small>
               </button>
-              <button onClick={() => onCapture("mark")}>
-                <span className="teacher-tool-icon">
-                  <ToolIcon name="paper" />
-                </span>
-                <strong>Mark a paper</strong>
-                <small>Capture, review & record</small>
+              <button onClick={()=>setTab("Classroom")}>
+                <span className="teacher-tool-icon"><ToolIcon name="paper"/></span>
+                <strong>Classroom</strong><small>Lessons, curriculum and TV</small>
               </button>
               <button onClick={() => setTab("Ask K9")}>
                 <span className="teacher-tool-icon"><ToolIcon name="Ask K9" /></span>
@@ -612,6 +599,21 @@ export function TeacherWorkspace({
                         ? "Not recorded"
                         : `${summary.profile.attendance_rate}%`}
                     </p>
+                    {!!summary.profile.topics_weak?.length&&<button onClick={()=>draft(
+                      "Make a printable revision worksheet for one learner. Topics to revisit: "+
+                      summary.profile.topics_weak?.slice(0,3).join(", ")+
+                      ". Include a worked example, five practice questions, a follow-up test and a separate answer key. Use no names.",
+                      summary.recent_papers[0]?.subject||"")}>Prepare individual practice</button>}
+                    {!!summary.follow_up?.length && <details>
+                      <summary>Compare the last two papers by topic</summary>
+                      {summary.follow_up.map((r,i)=><div key={i}>
+                        <strong>{r.subject} · {r.topic}</strong>
+                        <p>Previously {r.previous_correct}/{r.previous_attempted} correct · Latest {r.correct}/{r.attempted} correct</p>
+                        {r.correct<r.attempted&&<button onClick={()=>draft("Plan a short intervention on "+r.topic+
+                          " for a learner who answered "+r.correct+" of "+r.attempted+
+                          " correctly. Include one explanation, two guided examples and a three-question retest.",r.subject||"")}>Prepare follow-up</button>}
+                      </div>)}
+                    </details>}
                     <h3>Recent papers</h3>
                     {summary.recent_papers.length ? (
                       summary.recent_papers.map((p) => (
@@ -767,6 +769,11 @@ export function TeacherWorkspace({
             )}
           </>
         )}
+        {tab==="Classroom" && <>
+          <button onClick={()=>setTab("Home")}>← Home</button>
+          <Screen auth={auth}/>
+          <Planning auth={auth} draft={draft}/>
+        </>}
         {tab === "Ask K9" && (
           <>
             <Status k="ask" />
@@ -821,6 +828,8 @@ export function TeacherWorkspace({
             {answer && (
               <article className="teacher-card">
                 <p className="teacher-prewrap">{answer.answer}</p>
+                <button onClick={()=>window.print()}>Print draft</button>
+                <Screen auth={auth} initial={answer.answer}/>
                 <small>
                   Source: {answer.provider ?? "school server"}
                   {answer.model ? ` · ${answer.model}` : ""}
@@ -834,6 +843,7 @@ export function TeacherWorkspace({
         )}
         {tab === "Papers" && (
           <>
+            <History auth={auth}/>
             <div className="teacher-page-intro"><div><span className="teacher-overline">YOUR EXAM WORKFLOW</span><h2>Papers</h2><p>Captured, waiting and ready for review.</p></div><button onClick={() => onCapture("mark")}>Start marking ↗</button></div>
             <Status k="captures" />
             <div className="teacher-section-title">
@@ -986,7 +996,7 @@ export function TeacherWorkspace({
               <article className="teacher-period" key={c.id}>
                 <span>{clock(c.at)}</span>
                 <div>
-                  <strong>{kind(c.mode)} · completed</strong>
+                  <strong>{kind(c.mode)} · uploaded</strong>
                   <small>
                     #{c.id} · {statuses[c.id] ?? "Accepted by server"}
                   </small>
