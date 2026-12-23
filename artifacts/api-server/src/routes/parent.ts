@@ -10,6 +10,8 @@ import {
 import { eq, inArray, desc } from "drizzle-orm";
 import { pool } from "@workspace/db";
 import { requireAuth } from "../lib/auth";
+import { syncOnce } from "../lib/central-sync";
+import { annualPrice, normalizePhone, checkoutEmail } from "../lib/palmpesa";
 import { listDocumentsForStudent } from "../lib/student-documents";
 import { ensurePresenceTables, presenceConfig } from "../lib/presence-monitor";
 
@@ -24,6 +26,8 @@ async function centralFetch(path: string, init: RequestInit = {}): Promise<Respo
   const key = process.env["TENANT_LICENSE_KEY"] ?? "";
   return fetch(`${base}${path}`, {
     ...init,
+    signal: AbortSignal.timeout(15000),
+    redirect: "error",
     headers: {
       "content-type": "application/json",
       "x-tenant-license-key": key,
@@ -486,7 +490,9 @@ router.get("/v1/parent/subscriptions", async (req, res) => {
         student_code: c.student_code,
         plan: sub?.plan ?? "basic",
         status: sub?.status ?? "uncached",
-        monthly_price_tsh: sub?.monthly_price_tsh ?? 5000,
+        monthly_price_tsh: sub?.monthly_price_tsh ?? 0,
+        annual_price_tsh: sub ? annualPrice(sub.billing_period,sub.period_price_tsh,0) : 0,
+        checkout_enabled: req.auth?.parent_checkout_verified === true,
         expires_at: sub?.expires_at?.toISOString() ?? null,
         parent_phone: sub?.parent_phone ?? null,
       };
@@ -497,15 +503,16 @@ router.get("/v1/parent/subscriptions", async (req, res) => {
 
 /**
  * POST /v1/parent/subscriptions/pay
- * { child_id, phone? } — initiates an M-Pesa STK push for this child's
- * monthly subscription. The actual STK is simulated in the central server
- * (see routes/central.ts: /central/v1/payments/initiate). Returns the
- * payment_id which the client can poll until status flips to success/failed.
+ * Pay a server-quoted annual subscription with a verified parent identity.
+ * The legacy shared-PIN login intentionally never issues this claim.
  */
 router.post("/v1/parent/subscriptions/pay", async (req, res) => {
   const parentId = parentIdOr401(req, res);
   if (parentId == null) return;
-  const { child_id, phone } = req.body ?? {};
+  if (req.auth?.parent_checkout_verified !== true) {
+    res.status(403).json({error:"Verified parent enrollment is required before mobile-money checkout. Contact your school."}); return;
+  }
+  const { child_id, phone, payer_name, payer_email, amount_tsh, checkout_key } = req.body ?? {};
   if (typeof child_id !== "string" && typeof child_id !== "number") {
     res.status(400).json({ error: "child_id required" });
     return;
@@ -524,18 +531,20 @@ router.post("/v1/parent/subscriptions/pay", async (req, res) => {
     res.status(409).json({ error: "Subscription not synced yet — please retry in a moment." });
     return;
   }
-  const useAmount = sub.monthly_price_tsh > 0 ? sub.monthly_price_tsh : 5000;
-  const usePhone = (phone ?? sub.parent_phone ?? "").toString().trim();
-  if (!usePhone) {
-    res.status(400).json({ error: "Phone number required" });
-    return;
+  const useAmount = annualPrice(sub.billing_period,sub.period_price_tsh,0);
+  const usePhone = typeof phone === "string" ? normalizePhone(phone) : null;
+  if (!usePhone || !useAmount || amount_tsh !== useAmount || typeof payer_name !== "string" ||
+      !payer_name.trim() || payer_name.length > 255 || typeof payer_email !== "string" ||
+      !checkoutEmail(payer_email) || typeof checkout_key !== "string") {
+    res.status(400).json({error:"Refresh the annual quote and enter valid payer details"}); return;
   }
-  const upstream = await centralFetch("/api/central/v1/payments/initiate", {
-    method: "POST",
-    body: JSON.stringify({ student_code: code, phone: usePhone, amount_tsh: useAmount }),
-  });
-  const body = await upstream.json();
-  res.status(upstream.status).json(body);
+  try {
+    const upstream = await centralFetch("/api/central/v1/payments/initiate", {
+      method:"POST", body:JSON.stringify({student_code:code,phone:usePhone,amount_tsh:useAmount,
+        payer_name:payer_name.trim(),payer_email:payer_email.trim(),checkout_key}),
+    });
+    res.status(upstream.status).json(await upstream.json());
+  } catch { res.status(503).json({error:"Payment status uncertain. Retry the same checkout; do not create a new request."}); }
 });
 
 /**
@@ -583,7 +592,7 @@ router.get("/v1/parent/notifications", async (req, res) => {
         child_name: child?.name ?? r.student_name ?? r.student_code,
         student_code: r.student_code,
         plan: r.plan,
-        amount_tsh: r.monthly_price_tsh ?? 0,
+        amount_tsh: annualPrice(r.billing_period,r.period_price_tsh,0),
         days_remaining: days,
         expires_at: r.expires_at!.toISOString(),
         title: expired
@@ -593,7 +602,7 @@ router.get("/v1/parent/notifications", async (req, res) => {
           : `${child?.name ?? r.student_code}'s plan expires in ${days} day${days === 1 ? "" : "s"}`,
         body: expired
           ? "Premium KobeAI features for this child are paused. Pay now to reactivate."
-          : "Tap Pay now to renew for another 30 days.",
+          : "Renew your annual learning subscription.",
       };
     })
     .sort((a, b) => a.days_remaining - b.days_remaining);
@@ -611,6 +620,9 @@ router.get("/v1/parent/subscriptions/payment/:id", async (req, res) => {
   // prevents enumerating other parents' payment IDs (IDOR).
   const parentId = parentIdOr401(req, res);
   if (parentId == null) return;
+  if (req.auth?.parent_checkout_verified !== true) {
+    res.status(403).json({error:"Verified parent enrollment required"}); return;
+  }
   const id = Number(req.params.id);
   if (!Number.isFinite(id)) {
     res.status(400).json({ error: "Invalid payment id" });
@@ -630,6 +642,8 @@ router.get("/v1/parent/subscriptions/payment/:id", async (req, res) => {
     res.status(404).json({ error: "Payment not found" });
     return;
   }
+  if (body.payment.status === "success") await syncOnce();
+  res.setHeader("Cache-Control","no-store");
   res.json({ payment: body.payment });
 });
 

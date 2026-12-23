@@ -67,7 +67,7 @@ export function RenewalBanner() {
           <div className="flex-1 min-w-0">
             <p className="font-semibold text-sm leading-tight">{n.title}</p>
             <p className="text-xs opacity-80 mt-0.5">
-              Pay TSh {n.amount_tsh.toLocaleString()} via M-Pesa
+              Pay TSh {n.amount_tsh.toLocaleString()} via PalmPesa
             </p>
           </div>
           <ChevronRight className="w-5 h-5 mt-0.5 shrink-0 opacity-60" />

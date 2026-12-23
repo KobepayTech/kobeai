@@ -75,6 +75,8 @@ export async function syncOnce(): Promise<void> {
         status: string;
         plan: string;
         monthly_price_tsh?: number | null;
+        billing_period?: string;
+        period_price_tsh?: number;
         parent_phone?: string | null;
         expires_at: string | null;
       }>;
@@ -113,6 +115,8 @@ export async function syncOnce(): Promise<void> {
             student_name: s.student_name ?? null,
             status: s.status,
             plan: s.plan,
+            billing_period: s.billing_period === "year" ? "year" : "month",
+            period_price_tsh: s.period_price_tsh ?? 0,
             monthly_price_tsh: s.monthly_price_tsh ?? 0,
             parent_phone: s.parent_phone ?? null,
             expires_at: s.expires_at ? new Date(s.expires_at) : null,
@@ -124,6 +128,8 @@ export async function syncOnce(): Promise<void> {
               student_name: s.student_name ?? null,
               status: s.status,
               plan: s.plan,
+              billing_period: s.billing_period === "year" ? "year" : "month",
+              period_price_tsh: s.period_price_tsh ?? 0,
               monthly_price_tsh: s.monthly_price_tsh ?? 0,
               parent_phone: s.parent_phone ?? null,
               expires_at: s.expires_at ? new Date(s.expires_at) : null,

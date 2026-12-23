@@ -34,6 +34,8 @@ type Subscription = {
   plan: string;
   status: string;
   monthly_price_tsh: number;
+  annual_price_tsh: number;
+  checkout_enabled: boolean;
   expires_at: string | null;
   parent_phone: string | null;
 };
@@ -91,13 +93,23 @@ export default function SubscriptionPage() {
   const [payOpen, setPayOpen] = useState(false);
   const [selected, setSelected] = useState<Subscription | null>(null);
   const [phone, setPhone] = useState("");
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [checkoutKey, setCheckoutKey] = useState("");
+  const [paymentMessage, setPaymentMessage] = useState("");
   const [paymentId, setPaymentId] = useState<number | null>(null);
   const [payment, setPayment] = useState<Payment | null>(null);
   const [stage, setStage] = useState<"form" | "stk" | "done">("form");
   const [submitting, setSubmitting] = useState(false);
 
   function openPay(s: Subscription) {
+    if (!s.checkout_enabled || !s.annual_price_tsh) return;
     setSelected(s);
+    const storageKey = "k9-payment-key-" + s.child_id;
+    const key = sessionStorage.getItem(storageKey) ?? crypto.randomUUID();
+    sessionStorage.setItem(storageKey,key);
+    setCheckoutKey(key);
+    setPaymentMessage("");
     setPhone(s.parent_phone ?? "");
     setPayment(null);
     setPaymentId(null);
@@ -107,6 +119,7 @@ export default function SubscriptionPage() {
 
   async function startPayment() {
     if (!selected) return;
+    if (!selected.checkout_enabled || !checkoutKey) return;
     setSubmitting(true);
     try {
       const res = await fetch("/api/v1/parent/subscriptions/pay", {
@@ -115,7 +128,7 @@ export default function SubscriptionPage() {
           "content-type": "application/json",
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ child_id: selected.child_id, phone }),
+        body: JSON.stringify({ child_id: selected.child_id, phone, payer_name:name, payer_email:email, amount_tsh:selected.annual_price_tsh, checkout_key:checkoutKey }),
       });
       const body = await res.json();
       if (!res.ok) {
@@ -124,7 +137,10 @@ export default function SubscriptionPage() {
       }
       setPaymentId(body.payment_id);
       setStage("stk");
-      toast({ title: "STK push sent", description: body.message });
+      setPaymentMessage(body.message ?? "Check your phone for a payment prompt.");
+      toast({ title: "Payment request recorded", description: body.message });
+    } catch {
+      toast({title:"Payment status uncertain",description:"Retry this same checkout rather than starting a new payment.",variant:"destructive"});
     } finally {
       setSubmitting(false);
     }
@@ -134,17 +150,19 @@ export default function SubscriptionPage() {
   useEffect(() => {
     if (!paymentId || stage !== "stk") return;
     let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
       try {
         const res = await fetch(`/api/v1/parent/subscriptions/payment/${paymentId}`, {
           headers: { Authorization: `Bearer ${token}` },
         });
-        if (!res.ok) return;
+        if (!res.ok) { if (!cancelled) timer=setTimeout(tick,5000); return; }
         const body = await res.json();
         if (cancelled) return;
         setPayment(body.payment);
         if (body.payment.status !== "pending") {
           setStage("done");
+          if (selected) sessionStorage.removeItem("k9-payment-key-" + selected.child_id);
           if (body.payment.status === "success") {
             toast({ title: "Payment confirmed", description: `Receipt ${body.payment.mpesa_receipt}` });
             // Cache extends in ~60s sync. Force a refresh in a few seconds.
@@ -152,18 +170,19 @@ export default function SubscriptionPage() {
           } else {
             toast({ title: "Payment failed", description: body.payment.failure_reason ?? "Unknown error", variant: "destructive" });
           }
+          return;
         }
       } catch {
-        // swallow polling errors
+        // Temporary network errors do not mean the payment failed.
       }
+      if (!cancelled) timer=setTimeout(tick,5000);
     };
     void tick();
-    const id = setInterval(tick, 1500);
     return () => {
       cancelled = true;
-      clearInterval(id);
+      if (timer) clearTimeout(timer);
     };
-  }, [paymentId, stage, token, toast, queryClient]);
+  }, [paymentId, stage, token, toast, queryClient, selected]);
 
   if (!token) return null;
 
@@ -176,8 +195,8 @@ export default function SubscriptionPage() {
             <ShieldCheck className="w-5 h-5" />
             <h1 className="text-sm font-medium">Subscriptions</h1>
           </div>
-          <h2 className="text-2xl font-bold">Pay your child's monthly plan</h2>
-          <p className="text-sm text-white/80 mt-1">Settle KobeAI access — paid via M-Pesa STK push to the school bursar.</p>
+          <h2 className="text-2xl font-bold">Pay your child's annual plan</h2>
+          <p className="text-sm text-white/80 mt-1">Renew KobeAI learning access through PalmPesa mobile money.</p>
         </div>
       </div>
 
@@ -201,8 +220,8 @@ export default function SubscriptionPage() {
                   <p className="text-sm font-semibold capitalize">{s.plan}</p>
                 </div>
                 <div>
-                  <p className="text-xs text-gray-400 uppercase tracking-wide">Monthly</p>
-                  <p className="text-sm font-semibold">TSh {s.monthly_price_tsh.toLocaleString()}</p>
+                  <p className="text-xs text-gray-400 uppercase tracking-wide">Annual</p>
+                  <p className="text-sm font-semibold">{s.annual_price_tsh ? `TSh ${s.annual_price_tsh.toLocaleString()}` : "—"}</p>
                 </div>
                 <div className="col-span-2 flex items-center gap-2 text-xs text-gray-500">
                   <Calendar className="w-3.5 h-3.5" />
@@ -211,11 +230,11 @@ export default function SubscriptionPage() {
               </div>
               <Button
                 onClick={() => openPay(s)}
-                disabled={s.monthly_price_tsh === 0}
+                disabled={!s.checkout_enabled || !s.annual_price_tsh}
                 className="w-full h-12 rounded-xl shadow-lg shadow-primary/25"
               >
                 <Smartphone className="w-5 h-5 mr-2" />
-                {s.monthly_price_tsh === 0 ? "Free trial" : `Pay TSh ${s.monthly_price_tsh.toLocaleString()} via M-Pesa`}
+                {!s.checkout_enabled ? "Verified parent enrollment required" : !s.annual_price_tsh ? "Refresh subscription quote" : `Pay TSh ${s.annual_price_tsh.toLocaleString()}`}
               </Button>
             </Card>
           ))
@@ -237,11 +256,11 @@ export default function SubscriptionPage() {
             <div className="space-y-4 mt-2">
               <div className="rounded-2xl bg-gray-50 p-4 space-y-1">
                 <p className="text-xs text-gray-500">Amount due</p>
-                <p className="text-3xl font-bold text-primary">TSh {selected.monthly_price_tsh.toLocaleString()}</p>
-                <p className="text-xs text-gray-500 capitalize">{selected.plan} plan · 30 days</p>
+                <p className="text-3xl font-bold text-primary">TSh {selected.annual_price_tsh.toLocaleString()}</p>
+                <p className="text-xs text-gray-500 capitalize">{selected.plan} plan · 1 year</p>
               </div>
               <div className="space-y-2">
-                <Label htmlFor="phone">M-Pesa phone number</Label>
+                <Label htmlFor="phone">Mobile-money phone number</Label>
                 <Input
                   id="phone"
                   type="tel"
@@ -250,10 +269,16 @@ export default function SubscriptionPage() {
                   onChange={(e) => setPhone(e.target.value)}
                   className="h-12 rounded-xl text-base"
                 />
-                <p className="text-xs text-gray-500">An STK push will be sent here. Enter your M-Pesa PIN to confirm.</p>
+                <p className="text-xs text-gray-500">Approve the prompt on your phone. Never enter a mobile-money PIN in K9.</p>
               </div>
-              <Button onClick={startPayment} disabled={!phone || submitting} className="w-full h-12 rounded-xl">
-                {submitting ? "Sending request..." : "Send STK push"}
+              <div className="space-y-2">
+                <Label htmlFor="payer-name">Payer name</Label>
+                <Input id="payer-name" value={name} onChange={e=>setName(e.target.value)} autoComplete="name"/>
+                <Label htmlFor="payer-email">Receipt email (required by PalmPesa)</Label>
+                <Input id="payer-email" value={email} onChange={e=>setEmail(e.target.value)} type="email" autoComplete="email"/>
+              </div>
+              <Button onClick={startPayment} disabled={!phone || !name.trim() || !email.trim() || submitting} className="w-full h-12 rounded-xl">
+                {submitting ? "Starting payment..." : `Pay TSh ${selected.annual_price_tsh.toLocaleString()}`}
               </Button>
             </div>
           )}
@@ -264,10 +289,11 @@ export default function SubscriptionPage() {
                 <Loader2 className="w-8 h-8 text-primary animate-spin" />
               </div>
               <div>
-                <p className="font-semibold">STK push sent to {phone}</p>
-                <p className="text-sm text-gray-500 mt-1">Open M-Pesa, enter your PIN to confirm payment of TSh {selected?.monthly_price_tsh.toLocaleString()}.</p>
+                <p className="font-semibold">{paymentMessage}</p>
+                <p className="text-sm text-gray-500 mt-1">If your mobile-money prompt arrives, confirm payment of TSh {selected?.annual_price_tsh.toLocaleString()}.</p>
               </div>
-              <p className="text-xs text-gray-400">Waiting for confirmation...</p>
+              <p className="text-xs text-gray-400">Waiting for verified confirmation...</p>
+              <Button variant="outline" disabled={submitting} onClick={startPayment}>Retry same checkout</Button>
             </div>
           )}
 
@@ -279,7 +305,7 @@ export default function SubscriptionPage() {
               <div>
                 <p className="font-semibold text-lg">TSh {payment.amount_tsh.toLocaleString()} received</p>
                 <p className="text-sm text-gray-500 mt-1">Receipt: <span className="font-mono">{payment.mpesa_receipt}</span></p>
-                <p className="text-sm text-gray-500">Subscription extended by 30 days.</p>
+                <p className="text-sm text-gray-500">Annual subscription renewed.</p>
               </div>
               {payment.kp_granted && payment.kp_granted > 0 && (
                 <div

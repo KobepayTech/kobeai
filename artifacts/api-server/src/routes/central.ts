@@ -5,7 +5,6 @@ import {
   studentSubscriptionsTable,
   tenantUsageSnapshotsTable,
   subscriptionPaymentsTable,
-  usersTable,
   studentKpTable,
   kpLedgerTable,
   kpPendingGrantsTable,
@@ -17,6 +16,9 @@ import crypto from "node:crypto";
 import { requireAuth } from "../lib/auth";
 import { generateLicenseKey, compareLicenseKeys } from "../lib/license";
 import { logger } from "../lib/logger";
+import { annualPrice, bearerMatches, checkoutEmail, extendYear, financeSummary,
+  FINAL_FAILURES, normalizePhone, palmConfig, requestPayment, validOrderId,
+  verifyPayment } from "../lib/palmpesa";
 
 const router = Router();
 
@@ -369,57 +371,42 @@ router.post("/central/v1/roster", authenticateTenant, async (req, res) => {
 router.post("/central/v1/subscriptions/activate", authenticateTenant, async (req, res) => {
   const tenant = (req as Request & { tenant?: { id: number } }).tenant!;
   const studentCode = String(req.body?.student_code ?? "").trim();
-  const months = Math.min(36, Math.max(1, Number(req.body?.months ?? 12)));
+  const months = Number(req.body?.months ?? 12);
+  if (!Number.isSafeInteger(months) || months < 1 || months > 36) {
+    res.status(400).json({error:"months must be a whole number from 1 to 36"}); return;
+  }
   const reference = String(req.body?.reference ?? "").trim().slice(0, 120) || null;
-  const collectedBy = ["school", "parent_mpesa", "operator"].includes(String(req.body?.collected_by))
-    ? String(req.body.collected_by)
-    : "school";
+  // Tenant licenses may record school collections only; provider receipts
+  // and parent payment provenance are never accepted as client declarations.
+  const collectedBy = "school";
   if (!studentCode) {
     res.status(400).json({ error: "student_code required" });
     return;
   }
 
-  const [existing] = await db
-    .select()
-    .from(studentSubscriptionsTable)
-    .where(
-      and(
-        eq(studentSubscriptionsTable.tenant_id, tenant.id),
-        eq(studentSubscriptionsTable.student_code, studentCode),
-      ),
-    );
-  if (!existing) {
-    res.status(404).json({ error: "That student is not on this school's roster yet." });
-    return;
+  const result = await db.transaction(async tx => {
+    const [existing] = await tx.select().from(studentSubscriptionsTable).where(and(
+      eq(studentSubscriptionsTable.tenant_id, tenant.id),
+      eq(studentSubscriptionsTable.student_code, studentCode),
+    )).for("update");
+    if (!existing) return null;
+    if (reference && existing.collected_by === "school" && existing.collection_reference === reference)
+      return existing; // Immediate replay of school-collected activation.
+    const from = existing.expires_at && existing.expires_at > new Date() ? existing.expires_at : new Date();
+    const until = new Date(from);
+    until.setMonth(until.getMonth() + months);
+    const [updated] = await tx.update(studentSubscriptionsTable).set({
+      status:"active",plan:"learning",billing_period:months===12?"year":"month",
+      period_price_tsh:months===12?ANNUAL_TSH:Math.round((ANNUAL_TSH/12)*months),
+      monthly_price_tsh:normalisedMonthly(ANNUAL_TSH),collected_by:collectedBy,
+      collection_reference:reference,last_payment_at:new Date(),expires_at:until,updated_at:new Date(),
+    }).where(eq(studentSubscriptionsTable.id,existing.id)).returning();
+    return updated ?? null;
+  });
+  if (!result) {
+    res.status(404).json({error:"That student is not on this school's roster yet."}); return;
   }
-
-  const from =
-    existing.expires_at && existing.expires_at > new Date() ? existing.expires_at : new Date();
-  const until = new Date(from);
-  until.setMonth(until.getMonth() + months);
-
-  const [updated] = await db
-    .update(studentSubscriptionsTable)
-    .set({
-      status: "active",
-      plan: "learning",
-      billing_period: months === 12 ? "year" : "month",
-      period_price_tsh: months === 12 ? ANNUAL_TSH : Math.round((ANNUAL_TSH / 12) * months),
-      monthly_price_tsh: normalisedMonthly(ANNUAL_TSH),
-      collected_by: collectedBy,
-      collection_reference: reference,
-      last_payment_at: new Date(),
-      expires_at: until,
-      updated_at: new Date(),
-    })
-    .where(eq(studentSubscriptionsTable.id, existing.id))
-    .returning();
-
-  logger.info(
-    { tenant_id: tenant.id, studentCode, months, until: until.toISOString(), collectedBy },
-    "subscription activated",
-  );
-  res.json({ subscription: updated, expires_at: until.toISOString() });
+  res.json({subscription:result,expires_at:result.expires_at?.toISOString() ?? null});
 });
 
 router.post("/central/v1/sync", authenticateTenant, async (req, res) => {
@@ -442,6 +429,8 @@ router.post("/central/v1/sync", authenticateTenant, async (req, res) => {
       status: s.status,
       plan: s.plan,
       monthly_price_tsh: s.monthly_price_tsh,
+      billing_period: "year",
+      period_price_tsh: annualPrice(s.billing_period, s.period_price_tsh, ANNUAL_TSH),
       parent_phone: s.parent_phone,
       expires_at: s.expires_at?.toISOString() ?? null,
     })),
@@ -450,221 +439,231 @@ router.post("/central/v1/sync", authenticateTenant, async (req, res) => {
 
 // ---------------------------------------------------------------------------
 // PAYMENT / STK PUSH ROUTES — parent app initiates via local school server,
-// which proxies to here. License-key authed (school <-> central). After demo
-// confirmation, we extend the student's subscription and notify the bursar
+// which proxies to here. License-key authed (school <-> central). After verified
+// provider confirmation, we extend the student's subscription and notify the bursar
 // via the subscription_payments rows they read from /admin endpoints below.
 // ---------------------------------------------------------------------------
 
-/** Demo-only: simulate the M-Pesa STK callback by auto-completing in N ms. */
-const DEMO_STK_DELAY_MS = Number(process.env["DEMO_STK_DELAY_MS"] ?? 4000);
-
-async function completePayment(paymentId: number): Promise<void> {
-  const [payment] = await db
-    .select()
-    .from(subscriptionPaymentsTable)
-    .where(eq(subscriptionPaymentsTable.id, paymentId));
-  if (!payment || payment.status !== "pending") return;
-
-  // Demo: ~92% success rate so the failure path is also visible occasionally.
-  const failed = Math.random() < 0.08;
-  if (failed) {
-    // Idempotent: only flip if still pending (concurrent timer + manual
-    // callback could otherwise race and we'd "fail" an already-succeeded row).
-    await db
-      .update(subscriptionPaymentsTable)
-      .set({
-        status: "failed",
-        failure_reason: "Request cancelled by user",
-        completed_at: new Date(),
-      })
-      .where(and(eq(subscriptionPaymentsTable.id, paymentId), eq(subscriptionPaymentsTable.status, "pending")));
-    logger.info({ paymentId }, "subscription payment FAILED (demo)");
-    return;
+// A request reservation binds every later provider observation to a tenant,
+// student, price and immutable transaction ID. Legacy demo rows are not
+// eligible for provider verification or genuine receipts.
+type PayRow = typeof subscriptionPaymentsTable.$inferSelect;
+function expected(row: PayRow) {
+  return { transaction_id: row.checkout_request_id, order_id: row.provider_order_id, amount: row.amount_tsh };
+}
+function publicPayment(row: PayRow) {
+  const { payer_name: _name, payer_email: _email, ...safe } = row;
+  // Historical simulated successes cannot be presented as real payments.
+  if (safe.provider !== "palmpesa" || (safe.status === "success" && !safe.verified_at)) {
+    return { ...safe, status: "failed", mpesa_receipt: null,
+      failure_reason: "Historical payment not provider verified", kp_granted: 0 };
   }
-
-  const receipt = `M${crypto.randomBytes(5).toString("hex").toUpperCase()}`;
-  const newExpiry = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-
-  await db.transaction(async (tx) => {
-    // Conditional update + RETURNING claims the row exactly once. If a
-    // concurrent caller already settled this payment, the update returns
-    // zero rows and we skip the subscription renewal so we don't double-extend.
-    const claimed = await tx
-      .update(subscriptionPaymentsTable)
-      .set({
-        status: "success",
-        mpesa_receipt: receipt,
-        completed_at: new Date(),
-      })
-      .where(and(eq(subscriptionPaymentsTable.id, paymentId), eq(subscriptionPaymentsTable.status, "pending")))
-      .returning();
-    if (claimed.length === 0) {
-      logger.info({ paymentId }, "subscription payment already settled, skipping");
-      return;
-    }
-
-    // Renew the subscription on the source-of-truth table. Verify it touched
-    // exactly one row — if the subscription was deleted between initiate and
-    // complete, we surface that via logs instead of silently swallowing it.
-    const renewed = await tx
-      .update(studentSubscriptionsTable)
-      .set({
-        status: "active",
-        plan: payment.plan,
-        last_payment_at: new Date(),
-        expires_at: newExpiry,
-        updated_at: new Date(),
-      })
-      .where(
-        and(
-          eq(studentSubscriptionsTable.tenant_id, payment.tenant_id),
-          eq(studentSubscriptionsTable.student_code, payment.student_code),
-        ),
-      )
-      .returning({ id: studentSubscriptionsTable.id });
-    if (renewed.length === 0) {
-      logger.warn(
-        { paymentId, tenant_id: payment.tenant_id, student_code: payment.student_code },
-        "payment succeeded but subscription row missing — bursar should refund or recreate",
-      );
-    }
-
-    // Membership KP grant: every successful subscription payment also tops
-    // up the student's KP balance so the question-market is funded and the
-    // child has something to spend on locks. Conservation invariant
-    // (sum(kp_ledger.delta) == student_kp.balance) is preserved by doing
-    // both writes in this same transaction.
-    const grant = Number(process.env["MEMBERSHIP_KP_GRANT"] ?? 100);
-    if (grant > 0) {
-      const [student] = await tx
-        .select({ id: usersTable.id })
-        .from(usersTable)
-        .where(eq(usersTable.student_code, payment.student_code))
-        .limit(1);
-      if (student) {
-        const [bal] = await tx
-          .select({ balance: studentKpTable.balance })
-          .from(studentKpTable)
-          .where(eq(studentKpTable.user_id, student.id))
-          .for("update")
-          .limit(1);
-        const newBalance = (bal?.balance ?? 0) + grant;
-        await tx
-          .insert(studentKpTable)
-          .values({ user_id: student.id, balance: newBalance })
-          .onConflictDoUpdate({
-            target: studentKpTable.user_id,
-            set: { balance: newBalance, updated_at: new Date() },
-          });
-        await tx.insert(kpLedgerTable).values({
-          user_id: student.id,
-          delta: grant,
-          reason: "membership_grant",
-          balance_after: newBalance,
-        });
-        logger.info(
-          { paymentId, student_id: student.id, grant, newBalance },
-          "membership KP grant credited",
-        );
-      } else {
-        // No `users` row yet for this student_code (the per-school student
-        // hasn't been provisioned in this DB). Park the grant in
-        // `kp_pending_grants` so it isn't lost — it will be drained the
-        // first time that student calls a KP-aware endpoint.
-        await tx.insert(kpPendingGrantsTable).values({
-          student_code: payment.student_code,
-          delta: grant,
-          reason: "membership_grant",
-        });
-        logger.info(
-          { paymentId, student_code: payment.student_code, grant },
-          "no users row yet — KP grant parked in kp_pending_grants",
-        );
-      }
-    }
-  });
-  logger.info({ paymentId, receipt }, "subscription payment SUCCESS");
+  return { ...safe, kp_granted: 0 }; // Tenant-safe membership grant integration pending.
 }
 
-router.post("/central/v1/payments/initiate", authenticateTenant, async (req, res) => {
-  const tenant = (req as Request & { tenant?: { id: number } }).tenant!;
-  const { student_code, phone, amount_tsh } = req.body ?? {};
-  if (!student_code || !phone || !amount_tsh) {
-    res.status(400).json({ error: "student_code, phone, amount_tsh required" });
-    return;
-  }
-  // Verify the student belongs to this tenant — never let one school's license
-  // key initiate a payment against another school's student.
-  const [sub] = await db
-    .select()
-    .from(studentSubscriptionsTable)
-    .where(
-      and(
-        eq(studentSubscriptionsTable.tenant_id, tenant.id),
-        eq(studentSubscriptionsTable.student_code, student_code),
-      ),
-    );
-  if (!sub) {
-    res.status(404).json({ error: "Subscription not found for student" });
-    return;
-  }
-  const checkoutId = `ws_CO_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
-  const [created] = await db
-    .insert(subscriptionPaymentsTable)
-    .values({
-      tenant_id: tenant.id,
-      student_code,
-      student_name: sub.student_name,
-      plan: sub.plan,
-      amount_tsh: Number(amount_tsh),
-      phone: String(phone),
-      status: "pending",
-      checkout_request_id: checkoutId,
-    })
-    .returning();
-
-  // DEMO: schedule auto-completion. In production this is replaced by the
-  // /mpesa/callback webhook from Safaricom Daraja / Selcom / Azampay.
-  setTimeout(() => {
-    void completePayment(created.id).catch((err) =>
-      logger.warn({ err, paymentId: created.id }, "payment completion failed"),
-    );
-  }, DEMO_STK_DELAY_MS);
-
-  res.status(201).json({
-    payment_id: created.id,
-    checkout_request_id: created.checkout_request_id,
-    status: created.status,
-    amount_tsh: created.amount_tsh,
-    phone: created.phone,
-    message: `STK push sent to ${phone}. Enter your M-Pesa PIN to confirm.`,
+async function reconcilePayment(row: PayRow, orderId: string): Promise<void> {
+  const config = palmConfig();
+  if (!config || row.provider !== "palmpesa") throw new Error("PalmPesa unavailable");
+  const status = await verifyPayment(config, expected(row), orderId);
+  await db.transaction(async tx => {
+    // Both initiation and settlement lock subscription first to avoid deadlocks.
+    const [sub] = await tx.select().from(studentSubscriptionsTable).where(and(
+      eq(studentSubscriptionsTable.tenant_id, row.tenant_id),
+      eq(studentSubscriptionsTable.student_code, row.student_code),
+    )).for("update");
+    const [p] = await tx.select().from(subscriptionPaymentsTable)
+      .where(eq(subscriptionPaymentsTable.id,row.id)).for("update");
+    if (!p || p.provider !== "palmpesa" || p.checkout_request_id !== status.transaction_id ||
+      p.amount_tsh !== status.amount || (p.provider_order_id && p.provider_order_id !== status.order_id)) {
+      throw new Error("Reserved payment identity mismatch");
+    }
+    // A real completion is final, including duplicate or out-of-order callbacks.
+    if (p.status === "success" && p.verified_at) return;
+    if (status.status === "COMPLETED") {
+      if (!sub || !status.reference) throw new Error("Paid subscription needs operator reconciliation");
+      const now = new Date();
+      await tx.update(studentSubscriptionsTable).set({
+        status:"active", plan:"learning", billing_period:"year", period_price_tsh:p.amount_tsh,
+        monthly_price_tsh:normalisedMonthly(p.amount_tsh), collected_by:"parent_palmpesa",
+        collection_reference:status.order_id, last_payment_at:now,
+        expires_at:extendYear(sub.expires_at,now), updated_at:now,
+      }).where(eq(studentSubscriptionsTable.id,sub.id));
+      await tx.update(subscriptionPaymentsTable).set({
+        provider_order_id:status.order_id, status:"success", mpesa_receipt:status.reference,
+        verified_at:now, completed_at:now, failure_reason:null,
+      }).where(eq(subscriptionPaymentsTable.id,p.id));
+    } else if (FINAL_FAILURES.has(status.status)) {
+      await tx.update(subscriptionPaymentsTable).set({
+        provider_order_id:status.order_id, status:"failed", failure_reason:status.status,
+        completed_at:new Date(),
+      }).where(eq(subscriptionPaymentsTable.id,p.id));
+    } else if (p.status === "pending") {
+      await tx.update(subscriptionPaymentsTable).set({provider_order_id:status.order_id})
+        .where(eq(subscriptionPaymentsTable.id,p.id));
+    }
   });
+}
+
+async function initiatePalmPayment(req: Request, res: Response, tenant: {id:number}) {
+  const config = palmConfig();
+  if (!config || process.env["K9_PALMPESA_ENABLED"] !== "true") {
+    res.status(503).json({error:"Live payment requests are not enabled"}); return;
+  }
+  const code = typeof req.body?.student_code === "string" ? req.body.student_code.trim() : "";
+  const phone = typeof req.body?.phone === "string" ? normalizePhone(req.body.phone) : null;
+  const name = typeof req.body?.payer_name === "string" ? req.body.payer_name.trim() : "";
+  const email = typeof req.body?.payer_email === "string" ? req.body.payer_email.trim() : "";
+  const quoted = req.body?.amount_tsh;
+  const key = req.body?.checkout_key;
+  if (typeof key !== "string" || !/^[a-f0-9-]{36}$/.test(key)) {
+    res.status(400).json({error:"A unique checkout key is required"}); return; }
+  const transactionId = "K9-" + crypto.createHash("sha256")
+    .update(JSON.stringify([tenant.id, code, key])).digest("hex");
+  if (!code || !phone || !name || name.length > 255 || !checkoutEmail(email) ||
+       !Number.isSafeInteger(quoted)) {
+    res.status(400).json({error:"Student, valid mobile number, payer name, email and amount required"}); return;
+  }
+  const reservation = await db.transaction(async tx => {
+    const [sub] = await tx.select().from(studentSubscriptionsTable).where(and(
+      eq(studentSubscriptionsTable.tenant_id,tenant.id),
+      eq(studentSubscriptionsTable.student_code,code),
+    )).for("update");
+    if (!sub) return {error:"Subscription not found",status:404} as const;
+    const price = annualPrice(sub.billing_period,sub.period_price_tsh,ANNUAL_TSH);
+    const [pending] = await tx.select().from(subscriptionPaymentsTable).where(and(
+      eq(subscriptionPaymentsTable.tenant_id,tenant.id),
+      eq(subscriptionPaymentsTable.student_code,code),
+      eq(subscriptionPaymentsTable.provider,"palmpesa"),
+      eq(subscriptionPaymentsTable.status,"pending"),
+    )).orderBy(desc(subscriptionPaymentsTable.id)).limit(1);
+    const [existing] = await tx.select().from(subscriptionPaymentsTable).where(and(
+      eq(subscriptionPaymentsTable.checkout_request_id,transactionId),
+      eq(subscriptionPaymentsTable.tenant_id,tenant.id),
+      eq(subscriptionPaymentsTable.student_code,code),
+      eq(subscriptionPaymentsTable.provider,"palmpesa"),
+    )).limit(1);
+    if (existing) {
+      if (existing.amount_tsh !== quoted || existing.phone !== phone ||
+          existing.payer_name !== name || existing.payer_email !== email)
+        return {error:"Checkout key already bound to different payment details",status:409} as const;
+      return {payment:existing} as const;
+    }
+    if (!price || price !== quoted) return {error:"Quote changed; refresh your subscription before paying",status:409} as const;
+    if (pending) return {error:"A payment is still pending for this student; check it before trying again",status:409} as const;
+    const [payment] = await tx.insert(subscriptionPaymentsTable).values({
+      tenant_id:tenant.id, student_code:code, student_name:sub.student_name, plan:"learning",
+      amount_tsh:price, phone, payer_name:name, payer_email:email,
+      provider:"palmpesa", status:"pending", checkout_request_id:transactionId,
+    }).returning();
+    if (!payment) throw new Error("Could not reserve payment");
+    return {payment} as const;
+  });
+  if ("error" in reservation) {
+    res.status(reservation.status ?? 500).json({error:reservation.error}); return;
+  }
+  const payment = reservation.payment;
+  try {
+    // Replaying the same reservation with the same details is idempotent.
+    // Request POST never upgrades the subscription, even when it says completed.
+    if (payment.status === "pending" && !payment.provider_order_id) {
+      const accepted = await requestPayment(config,expected(payment),{phone,name,email});
+      await db.update(subscriptionPaymentsTable).set({provider_order_id:accepted.order_id})
+        .where(and(eq(subscriptionPaymentsTable.id,payment.id),
+          isNull(subscriptionPaymentsTable.provider_order_id)));
+      await reconcilePayment({...payment,provider_order_id:accepted.order_id},accepted.order_id);
+    } else if (payment.status !== "success" && payment.provider_order_id) {
+      await reconcilePayment(payment,payment.provider_order_id);
+    }
+  } catch {
+    // Keep pending on lost responses; a retry or callback recovers this same
+    // transaction ID. Never create a second payment on an uncertain result.
+    logger.warn({payment_id:payment.id},"PalmPesa request or verification unresolved");
+  }
+  const [current] = await db.select().from(subscriptionPaymentsTable)
+    .where(eq(subscriptionPaymentsTable.id,payment.id));
+  if (!current) throw new Error("Reserved payment missing");
+  res.status(202).json({payment_id:current.id,checkout_request_id:current.checkout_request_id,
+    status:current.status,amount_tsh:current.amount_tsh,phone:current.phone,
+    message:current.provider_order_id ? "Check your mobile-money prompt; payment is verified separately."
+      : "Request pending. Retry with the same details if the prompt does not arrive."});
+}
+router.post("/central/v1/payments/initiate",authenticateTenant, async (req,res) => {
+  await initiatePalmPayment(req,res,(req as Request & {tenant?: {id:number}}).tenant!);
+});
+// Already covered by the super_admin JWT middleware above. A single explicitly
+// consented launch test can be made by the operator after live configuration.
+router.post("/central/v1/admin/tenants/:id/payments/initiate", async (req,res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) {res.status(400).json({error:"Invalid tenant"});return;}
+  const [tenant] = await db.select().from(tenantsTable).where(and(eq(tenantsTable.id,id),eq(tenantsTable.active,true)));
+  if (!tenant) {res.status(404).json({error:"Tenant unavailable"});return;}
+  await initiatePalmPayment(req,res,tenant);
 });
 
-router.get("/central/v1/payments/:id", authenticateTenant, async (req, res) => {
-  const tenant = (req as Request & { tenant?: { id: number } }).tenant!;
-  const id = Number(req.params.id);
-  const [payment] = await db
-    .select()
-    .from(subscriptionPaymentsTable)
-    .where(
-      and(
-        eq(subscriptionPaymentsTable.id, id),
-        eq(subscriptionPaymentsTable.tenant_id, tenant.id),
-      ),
-    );
-  if (!payment) {
-    res.status(404).json({ error: "Payment not found" });
-    return;
+// A callback is an untrusted notification. Re-fetch the provider record
+// using its exact order ID, and match its transaction and amount to our
+// reserved payment. This also recovers a lost initiation response.
+router.post("/central/v1/payments/palmpesa/callback", async (req,res) => {
+  const {transaction_id,order_id,amount,currency} = req.body ?? {};
+  if (typeof transaction_id !== "string" || !/^K9-[a-f0-9]{64}$/.test(transaction_id) ||
+      !validOrderId(order_id) || currency !== "TZS" || !Number.isSafeInteger(amount)) {
+    res.status(400).json({error:"Invalid notification"}); return;
   }
-  // Surface the KP bonus the parent app shows on the success screen. Only
-  // populated when the payment actually settled — failed/pending payments
-  // never trigger the grant transaction in completePayment.
-  const kp_granted =
-    payment.status === "success"
-      ? Number(process.env["MEMBERSHIP_KP_GRANT"] ?? 100)
-      : 0;
-  res.json({ payment: { ...payment, kp_granted } });
+  const [payment] = await db.select().from(subscriptionPaymentsTable).where(and(
+    eq(subscriptionPaymentsTable.checkout_request_id,transaction_id),
+    eq(subscriptionPaymentsTable.provider,"palmpesa")));
+  if (!payment || payment.amount_tsh !== amount ||
+      (payment.provider_order_id && payment.provider_order_id !== order_id)) {
+    res.status(404).json({error:"Unknown payment"}); return;
+  }
+  if (payment.status === "success" && payment.verified_at && payment.provider_order_id === order_id) {
+    res.json({received:true}); return;
+  }
+  try {
+    await reconcilePayment(payment,order_id);
+    res.json({received:true});
+  } catch {
+    res.status(503).json({error:"Verification unavailable; retry later"});
+  }
+});
+router.get("/central/v1/payments/:id", authenticateTenant, async (req,res) => {
+  const tenant = (req as Request & {tenant?: {id:number}}).tenant!;
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) { res.status(400).json({error:"Invalid id"}); return; }
+  const [payment] = await db.select().from(subscriptionPaymentsTable).where(and(
+    eq(subscriptionPaymentsTable.tenant_id,tenant.id),eq(subscriptionPaymentsTable.id,id)));
+  if (!payment) { res.status(404).json({error:"Payment not found"}); return; }
+  if (payment.provider === "palmpesa" && payment.provider_order_id && payment.status !== "success") {
+    try { await reconcilePayment(payment,payment.provider_order_id); }
+    catch { logger.warn({payment_id:id},"Payment status unverifiable"); }
+  }
+  const [current] = await db.select().from(subscriptionPaymentsTable).where(eq(subscriptionPaymentsTable.id,id));
+  res.setHeader("Cache-Control","no-store");
+  res.json({payment:publicPayment(current ?? payment)});
+});
+
+// Service-to-service only. No names, phones, IDs or raw transactions.
+router.get("/central/v1/finance/summary", async (req,res) => {
+  res.setHeader("Cache-Control","no-store");
+  if (!bearerMatches(req.header("authorization"),process.env["KOBETECH_FINANCE_TOKEN"])) {
+    res.status(401).json({error:"Unauthorized"}); return;
+  }
+  const result = await db.execute<{receipts:string;gross:string;subscriptions:string}>(sql`
+    WITH paid AS (
+      SELECT tenant_id,student_code,provider_order_id,amount_tsh
+      FROM subscription_payments WHERE provider='palmpesa' AND status='success'
+        AND verified_at IS NOT NULL AND provider_order_id IS NOT NULL AND amount_tsh > 0
+    )
+    SELECT (SELECT count(*)::text FROM paid) AS receipts,
+      (SELECT coalesce(sum(amount_tsh),0)::text FROM paid) AS gross,
+      (SELECT count(*)::text FROM student_subscriptions s
+        WHERE s.status='active' AND s.expires_at > now() AND s.collected_by='parent_palmpesa'
+          AND EXISTS (SELECT 1 FROM paid p WHERE p.tenant_id=s.tenant_id
+             AND p.student_code=s.student_code AND p.provider_order_id=s.collection_reference)) AS subscriptions
+  `);
+  const totals = result.rows[0];
+  if (!totals) {res.status(503).json({error:"Finance summary unavailable"});return;}
+  res.json(financeSummary(Number(totals.receipts),totals.gross,Number(totals.subscriptions)));
 });
 
 router.get("/central/v1/payments", authenticateTenant, async (req, res) => {
@@ -676,15 +675,16 @@ router.get("/central/v1/payments", authenticateTenant, async (req, res) => {
     .where(eq(subscriptionPaymentsTable.tenant_id, tenant.id))
     .orderBy(desc(subscriptionPaymentsTable.initiated_at))
     .limit(limit);
-  const successful = payments.filter((p) => p.status === "success");
+  const sanitized = payments.map(publicPayment);
+  const successful = sanitized.filter((p) => p.status === "success");
   const collected_tsh = successful.reduce((sum, p) => sum + p.amount_tsh, 0);
   res.json({
-    payments,
+    payments: sanitized,
     summary: {
       total_count: payments.length,
       success_count: successful.length,
-      pending_count: payments.filter((p) => p.status === "pending").length,
-      failed_count: payments.filter((p) => p.status === "failed").length,
+      pending_count: sanitized.filter((p) => p.status === "pending").length,
+      failed_count: sanitized.filter((p) => p.status === "failed").length,
       collected_tsh,
     },
   });
@@ -699,7 +699,7 @@ router.get("/central/v1/admin/tenants/:id/payments", async (req, res) => {
     .where(eq(subscriptionPaymentsTable.tenant_id, tenant_id))
     .orderBy(desc(subscriptionPaymentsTable.initiated_at))
     .limit(100);
-  res.json({ payments });
+  res.json({ payments: payments.map(publicPayment) });
 });
 
 // ---------------------------------------------------------------------------

@@ -27,6 +27,8 @@ export type Principal = {
   advertiser_id?: number; // when role === advertiser
   email?: string;
   name?: string;
+  // Only a future real parent identity-enrollment flow may issue this.
+  parent_checkout_verified?: true;
 };
 
 /** Convenience for developer-only routes. Returns 403 if not a developer. */

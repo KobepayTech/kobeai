@@ -256,3 +256,57 @@ completing a separate M-Pesa flow, by an enormous margin — but it does mean
 KobeAI's revenue depends on the school choosing to bill for it. The revenue
 share is what makes that alignment real, and it belongs in the tenant record
 rather than in code.
+
+## PalmPesa verified-payment rollout (candidate)
+
+Provider integration follows the official [PalmPesa v2 reference](https://documentation.palmpesa.co.tz/).
+The old automatic payment-success timer and generated references are removed;
+historical demo payment rows do not qualify for real receipts or finance totals.
+The annual price is quoted by central, copied through the school subscription
+cache, and confirmed again when reserving the payment. Provider POST acceptance
+never activates a subscription. Callback and polling invoke the authenticated
+provider GET and require matching transaction, order, TZS amount and currency.
+Only COMPLETED with a verified receipt is settled, in the same database
+transaction as the annual renewal. Replaying the same client checkout key is
+safe; a different checkout cannot initiate while a previous request is pending.
+Late completions after expiry are still honored.
+
+Deployment prerequisites (not yet completed):
+
+1. Apply the additive Drizzle schema update on a backed-up staging database
+   before running the new central/school servers. No existing receipt rows are
+   rewritten; provider-null rows remain excluded as historical/unverified.
+2. Configure on central only: `PALMPESA_API_TOKEN` (approved merchant's secret),
+   `PALMPESA_CALLBACK_URL=https://<central-host>/api/central/v1/payments/palmpesa/callback`.
+   Do not commit secrets or expose them to school or parent browsers.
+   `K9_PALMPESA_ENABLED` defaults off and must only be turned on for an
+   explicitly authorized integration test with the intended merchant.
+3. **Do not launch public parent checkout with the existing shared demo PIN.**
+   The existing login deliberately does not issue the signed
+   `parent_checkout_verified` claim. Implement verified parent identity
+   enrollment (e.g. one-time phone verification, rate-limited, unique parent
+   account with school-issued child claim), and issue that claim only after
+   verification. Until then the parent API and UI refuse live checkout.
+   No environment flag by itself bypasses this gate.
+4. A single owner-approved integration test can use the existing super-admin
+   JWT-protected `POST /api/central/v1/admin/tenants/:id/payments/initiate`,
+   with the actual tenant and student, confirmed annual price, payer's phone,
+   name, receipt email and unique UUID `checkout_key`. The endpoint is disabled
+   until the central launch switch is deliberately enabled. No real test or
+   money movement is part of this PR. The provider requires the receipt email;
+   the parent enters it rather than inventing one from the phone. School staff
+   bulk prompts remain disabled until there is per-payer consent and durable
+   idempotency. Existing school-collected activation is not provider revenue.
+5. If initiation response is lost, replay the same checkout key and payer details;
+   do not create another prompt. Review unmatched or deleted-student payments
+   with the bursar. Existing membership KP grants are paused for verified
+   payments until a tenant-scoped grant source can be safely identified.
+6. `GET /api/central/v1/finance/summary` is a service-only, read-only aggregate
+   for KobeTech Super Admin. Configure a dedicated server-only
+   `KOBETECH_FINANCE_TOKEN` (minimum 32 characters); receiver config
+   `KOBETECH_K9_FINANCE_URL` is the exact HTTPS URL above ending in
+   `/finance/summary`, and `KOBETECH_K9_FINANCE_TOKEN` is the matching secret.
+   Gross is lifetime confirmed PalmPesa K9 collections (not school fee
+   receipts), paid subscriptions counts active unexpired rows with corresponding
+   verified provider order; no personal information is exported. Paid expenses
+   are unknown, represented as null. No merchant balance is invented.
