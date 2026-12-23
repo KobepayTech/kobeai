@@ -743,7 +743,7 @@ export const studentSubscriptionsTable = pgTable(
     // fee alongside its own — the normal case — and carries the
     // fee_transactions.id that paid for it, so an activation is always
     // traceable back to a specific payment on the school's own ledger.
-    collected_by: text("collected_by"), // 'school' | 'parent_mpesa' | 'operator'
+    collected_by: text("collected_by"), // 'school' | 'parent_palmpesa' | 'operator'
     collection_reference: text("collection_reference"),
     parent_phone: text("parent_phone"),
     last_payment_at: timestamp("last_payment_at"),
@@ -769,6 +769,8 @@ export const subscriptionCacheTable = pgTable("subscription_cache", {
   student_name: text("student_name"),
   status: text("status").notNull(),
   plan: text("plan").notNull(),
+  billing_period: text("billing_period").notNull().default("month"),
+  period_price_tsh: integer("period_price_tsh").notNull().default(0),
   monthly_price_tsh: integer("monthly_price_tsh").notNull().default(0),
   parent_phone: text("parent_phone"),
   expires_at: timestamp("expires_at"),
@@ -818,13 +820,13 @@ export const parentAiCallRequestsTable = pgTable("parent_ai_call_requests", {
 export type ParentAiCallRequest = typeof parentAiCallRequestsTable.$inferSelect;
 
 /**
- * Subscription payments collected via M-Pesa STK push from the parent app.
+ * Subscription payments collected through verified PalmPesa mobile money.
  * Lives on the central server (the bursar of each school sees the rows for
  * their own tenant_id; central also drives subscription renewal upon success).
  *
  * Lifecycle:
  *   pending  -> STK push has been initiated, waiting on parent PIN
- *   success  -> M-Pesa callback confirmed; subscription extended
+ *   success  -> provider GET verified; subscription extended
  *   failed   -> STK timeout / parent declined / insufficient funds
  */
 export const subscriptionPaymentsTable = pgTable("subscription_payments", {
@@ -839,11 +841,20 @@ export const subscriptionPaymentsTable = pgTable("subscription_payments", {
   phone: text("phone").notNull(),
   status: text("status").notNull().default("pending"),
   checkout_request_id: text("checkout_request_id").notNull(),
+  provider: text("provider"), // null identifies historical, non-verified payments
+  provider_order_id: text("provider_order_id"),
+  payer_name: text("payer_name"),
+  payer_email: text("payer_email"),
+  verified_at: timestamp("verified_at"),
   mpesa_receipt: text("mpesa_receipt"),
   failure_reason: text("failure_reason"),
   initiated_at: timestamp("initiated_at").defaultNow().notNull(),
   completed_at: timestamp("completed_at"),
-});
+}, (t) => ({
+  palm_order_unique: uniqueIndex("subscription_palm_order_unique").on(t.provider_order_id),
+  palm_tx_unique: uniqueIndex("subscription_palm_tx_unique").on(t.checkout_request_id)
+    .where(sql`${t.provider} = 'palmpesa'`),
+}));
 export type SubscriptionPayment = typeof subscriptionPaymentsTable.$inferSelect;
 
 /**

@@ -1,9 +1,6 @@
 import { Router } from "express";
 import PDFDocument from "pdfkit";
-import { and, eq, inArray } from "drizzle-orm";
-import { db, usersTable } from "@workspace/db";
 import { requireAuth } from "../lib/auth";
-import { parentPhones } from "../lib/fees";
 import { logger } from "../lib/logger";
 
 const router = Router();
@@ -12,7 +9,7 @@ const SCHOOL_NAME = process.env["SCHOOL_NAME"] ?? "Demo Secondary School";
 
 /**
  * GET /v1/bursar/subscription-payments
- * Lists subscription M-Pesa collections for THIS school. Reads from the
+ * Lists subscription mobile-money collections for THIS school. Reads from the
  * central server using the school's tenant license key.
  *
  * The bursar uses this to reconcile incoming parent payments and to see
@@ -76,6 +73,8 @@ router.get("/v1/bursar/subscription-payments/:id/receipt.pdf", requireAuth(["adm
     phone: string;
     status: string;
     mpesa_receipt: string | null;
+    provider?: string;
+    verified_at?: string | null;
     initiated_at: string;
     completed_at: string | null;
   };
@@ -95,7 +94,7 @@ router.get("/v1/bursar/subscription-payments/:id/receipt.pdf", requireAuth(["adm
     res.status(502).json({ error: "Central unreachable" });
     return;
   }
-  if (payment.status !== "success") {
+  if (payment.status !== "success" || payment.provider !== "palmpesa" || !payment.verified_at) {
     res.status(404).json({ error: `No receipt: payment is ${payment.status}` });
     return;
   }
@@ -123,7 +122,7 @@ router.get("/v1/bursar/subscription-payments/:id/receipt.pdf", requireAuth(["adm
     ["Student", `${payment.student_name} (${payment.student_code})`],
     ["Plan", payment.plan.charAt(0).toUpperCase() + payment.plan.slice(1)],
     ["Paid by", payment.phone],
-    ["Method", "M-Pesa STK push"],
+    ["Method", "PalmPesa mobile money"],
   ];
   doc.fontSize(10);
   for (const [label, value] of rows) {
@@ -150,7 +149,7 @@ router.get("/v1/bursar/subscription-payments/:id/receipt.pdf", requireAuth(["adm
     .fillColor("#666666")
     .font("Helvetica-Oblique")
     .text(
-      "This payment renews the student's subscription for 30 days from the payment date. Keep this receipt for your records.",
+      "This payment renews the student's annual subscription. Keep this receipt for your records.",
       { align: "left" },
     );
   doc.moveDown(2);
@@ -233,100 +232,10 @@ router.get("/v1/admin/cheat-sheet.pdf", (_req, res) => {
   doc.end();
 });
 
-/**
- * POST /v1/bursar/invoices/bulk
- * Sends an STK push to multiple parents in one click. The bursar selects
- * a list of student_ids + an amount; we proxy each one through the central
- * server's /central/v1/payments/initiate endpoint (using the school's
- * tenant license key) so the resulting subscription_payments rows live in
- * central where the rest of the billing flow expects them.
- *
- * AUTH: teacher/admin only (real PII — initiates a charge on a parent's
- * phone). Rate limit is implicit — central enforces idempotency by
- * checkout_request_id.
- *
- * Body: { student_ids: string[] }   — student_code values, e.g. ["STU0007"]
- *       { amount_tsh: number }
- * Response: { successes, failures, results: [{ student_id, ok, payment_id?, error? }] }
- */
-router.post("/v1/bursar/invoices/bulk", requireAuth(["admin", "teacher", "super_admin"]), async (req, res) => {
-  const studentIds: unknown[] = Array.isArray(req.body?.student_ids) ? req.body.student_ids : [];
-  const amount = Number(req.body?.amount_tsh);
-  if (studentIds.length === 0) {
-    res.status(400).json({ error: "student_ids must be a non-empty array" });
-    return;
-  }
-  if (studentIds.length > 100) {
-    res.status(400).json({ error: "max 100 invoices per batch" });
-    return;
-  }
-  if (!Number.isFinite(amount) || amount <= 0) {
-    res.status(400).json({ error: "amount_tsh must be a positive number" });
-    return;
-  }
-  const base = process.env["CENTRAL_BASE_URL"] ?? "";
-  const key = process.env["TENANT_LICENSE_KEY"] ?? "";
-  if (!base || !key) {
-    res.status(503).json({ error: "central server not configured" });
-    return;
-  }
-  // A phone per student, from `parent_children` → the parent's user row.
-  // This used to derive one from the student id, which meant a real STK push
-  // at a real stranger's phone every time a bursar pressed "Bulk invoice".
-  // A student with no linked parent is reported, never guessed at.
-  const wanted = studentIds.map((sid) => String(sid));
-  const students = await db
-    .select({ id: usersTable.id, name: usersTable.name, student_code: usersTable.student_code })
-    .from(usersTable)
-    .where(and(eq(usersTable.role, "student"), inArray(usersTable.student_code, wanted)));
-  const phones = await parentPhones(students.map((s) => s.id));
-
-  const results = await Promise.all(
-    wanted.map(async (idStr) => {
-      const student = students.find((s) => s.student_code === idStr);
-      if (!student) {
-        return { student_id: idStr, ok: false, error: "student not found" };
-      }
-      const phone = phones.get(student.id)?.[0]?.phone;
-      if (!phone) {
-        return {
-          student_id: idStr,
-          ok: false,
-          error: "no parent phone linked — send this family a claim code first",
-        };
-      }
-      try {
-        const upstream = await fetch(`${base}/api/central/v1/payments/initiate`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-tenant-license-key": key,
-          },
-          body: JSON.stringify({
-            student_code: student.student_code,
-            phone,
-            amount_tsh: amount,
-          }),
-          signal: AbortSignal.timeout(8000),
-        });
-        if (!upstream.ok) {
-          const text = await upstream.text().catch(() => "");
-          return { student_id: idStr, ok: false, error: `central ${upstream.status}: ${text.slice(0, 120)}` };
-        }
-        const body = (await upstream.json()) as { payment_id?: number };
-        return { student_id: idStr, ok: true, payment_id: body.payment_id, phone };
-      } catch (err) {
-        logger.warn({ err, student_id: idStr }, "bulk invoice initiate failed");
-        return { student_id: idStr, ok: false, error: "central unreachable" };
-      }
-    }),
-  );
-  const successes = results.filter((r) => r.ok).length;
-  res.status(207).json({
-    successes,
-    failures: results.length - successes,
-    results,
-  });
+// Bulk prompts lack a payer-consent and idempotency contract. Disable until
+// an authorized individual checkout / invoicing workflow is implemented.
+router.post("/v1/bursar/invoices/bulk", requireAuth(["admin", "teacher", "super_admin"]), async (_req,res) => {
+  res.status(409).json({error:"Bulk payment prompts are disabled. Use the individually verified payment workflow."});
 });
 
 export default router;
